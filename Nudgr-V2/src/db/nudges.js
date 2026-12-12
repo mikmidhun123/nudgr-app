@@ -19,7 +19,11 @@ export const NUDGE_REPEAT_MODE = {
   MULTIPLE_PER_DAY: 'multiple_per_day',
 };
 
-function localDateKey(date) {
+function localDateKey(date, tzOffsetMinutes = null) {
+  if (typeof tzOffsetMinutes === 'number' && Number.isFinite(tzOffsetMinutes)) {
+    const shifted = new Date(date.getTime() + tzOffsetMinutes * 60000);
+    return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, '0')}-${String(shifted.getUTCDate()).padStart(2, '0')}`;
+  }
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
@@ -38,12 +42,14 @@ export function nudgeDoc(id) {
  *
  * @param {object} nudge - The Nudgr document
  * @param {Date} [now=new Date()] - Current time
+ * @param {number|null} [tzOffsetMinutes=null] - Optional explicit UTC offset in minutes
  * @returns {boolean}
  */
-export function isNudgeActive(nudge, now = new Date()) {
+export function isNudgeActive(nudge, now = new Date(), tzOffsetMinutes = null) {
   if (!nudge) return false;
   if (nudge.status === NUDGE_STATUS.CANCELLED) return false;
 
+  const d = now instanceof Date ? now : new Date(now);
   const repeatMode = nudge.repeatMode || NUDGE_REPEAT_MODE.ONCE;
   if (
     repeatMode === NUDGE_REPEAT_MODE.ONCE &&
@@ -52,7 +58,7 @@ export function isNudgeActive(nudge, now = new Date()) {
     return false;
   }
 
-  if (typeof nudge.schedule?.expiresAt === 'number' && nudge.schedule.expiresAt > 0 && now.getTime() >= nudge.schedule.expiresAt) {
+  if (typeof nudge.schedule?.expiresAt === 'number' && nudge.schedule.expiresAt > 0 && d.getTime() >= nudge.schedule.expiresAt) {
     return false;
   }
 
@@ -63,11 +69,11 @@ export function isNudgeActive(nudge, now = new Date()) {
 
   // If disabled for today only, check if we have crossed into the next calendar day
   if (nudge.disableMode === NUDGE_DISABLE_MODE.TODAY) {
-    const todayStr = localDateKey(now);
+    const todayStr = localDateKey(d, tzOffsetMinutes);
     if (nudge.disabledUntilDate === todayStr) {
       return false;
     }
-    if (typeof nudge.disabledUntil === 'number' && now.getTime() < nudge.disabledUntil) {
+    if (typeof nudge.disabledUntil === 'number' && d.getTime() < nudge.disabledUntil) {
       return false;
     }
     return true;

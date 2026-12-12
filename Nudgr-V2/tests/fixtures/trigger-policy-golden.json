@@ -1,0 +1,261 @@
+{
+  "triggerIds": [
+    {
+      "name": "same 60s arrival bucket produces identical deterministic ID",
+      "nudgeId": "nudge_bus_1",
+      "enterTimeMs": 1796032805123,
+      "expected": "trig_17f91f83d6cf1b7b"
+    },
+    {
+      "name": "end of same 60s arrival bucket produces identical deterministic ID",
+      "nudgeId": "nudge_bus_1",
+      "enterTimeMs": 1796032859999,
+      "expected": "trig_17f91f83d6cf1b7b"
+    },
+    {
+      "name": "next 60s arrival bucket produces distinct deterministic ID",
+      "nudgeId": "nudge_bus_1",
+      "enterTimeMs": 1796032860000,
+      "expected": "trig_16f91df087926eda"
+    }
+  ],
+  "calendar": [
+    {
+      "name": "UTC midnight transition splits IST (+330) and EST (-300)",
+      "nowMs": 1761850800000,
+      "tzOffsetMinutes": 330,
+      "expectedDayIndex": 20392,
+      "expectedDateKey": "2025-10-31"
+    },
+    {
+      "name": "Negative UTC offset EST (-300) stays on previous calendar day",
+      "nowMs": 1761850800000,
+      "tzOffsetMinutes": -300,
+      "expectedDayIndex": 20391,
+      "expectedDateKey": "2025-10-30"
+    }
+  ],
+  "geometry": [
+    {
+      "name": "2.5km boundary with matched OS region allows 150m min tolerance on 2501.89m fix",
+      "nudge": {
+        "id": "geo_1",
+        "senderUid": "alice",
+        "recipientUid": "bob",
+        "triggerLatitude": 12.9716,
+        "triggerLongitude": 77.5946,
+        "radiusKm": 2.5
+      },
+      "latitude": 12.9941,
+      "longitude": 77.5946,
+      "accuracyMeters": 40,
+      "isMatchingRegion": true,
+      "expectedInsideWithTolerance": true,
+      "expectedExitedWithHysteresis": false
+    },
+    {
+      "name": "bus cell/Wi-Fi fix at 2950m with 500m accuracy matches 2500m + 500m tolerance",
+      "nudge": {
+        "id": "geo_2",
+        "senderUid": "alice",
+        "recipientUid": "bob",
+        "triggerLatitude": 12.9716,
+        "triggerLongitude": 77.5946,
+        "radiusKm": 2.5
+      },
+      "latitude": 12.998,
+      "longitude": 77.5946,
+      "accuracyMeters": 500,
+      "isMatchingRegion": true,
+      "expectedInsideWithTolerance": true,
+      "expectedExitedWithHysteresis": false
+    },
+    {
+      "name": "wild 2500m cell accuracy at 3500m is capped at 800m tolerance so it never false-fires",
+      "nudge": {
+        "id": "geo_3",
+        "senderUid": "alice",
+        "recipientUid": "bob",
+        "triggerLatitude": 12.9716,
+        "triggerLongitude": 77.5946,
+        "radiusKm": 2.5
+      },
+      "latitude": 13.0035,
+      "longitude": 77.5946,
+      "accuracyMeters": 2500,
+      "isMatchingRegion": true,
+      "expectedInsideWithTolerance": false,
+      "expectedExitedWithHysteresis": false
+    },
+    {
+      "name": "clear exit beyond radius + 200m hysteresis re-arms inside state",
+      "nudge": {
+        "id": "geo_4",
+        "senderUid": "alice",
+        "recipientUid": "bob",
+        "triggerLatitude": 12.9716,
+        "triggerLongitude": 77.5946,
+        "radiusKm": 2.5
+      },
+      "latitude": 12.9991,
+      "longitude": 77.5946,
+      "accuracyMeters": 25,
+      "isMatchingRegion": false,
+      "expectedInsideWithTolerance": false,
+      "expectedExitedWithHysteresis": true
+    }
+  ],
+  "eligibility": [
+    {
+      "name": "active one-shot nudge inside weekday daytime window triggers",
+      "nowMs": 1794803400000,
+      "tzOffsetMinutes": 330,
+      "insideZone": false,
+      "nudge": {
+        "id": "elig_1",
+        "senderUid": "alice",
+        "recipientUid": "bob",
+        "status": "active",
+        "enabled": true,
+        "repeatMode": "once",
+        "triggerLatitude": 12.9716,
+        "triggerLongitude": 77.5946,
+        "radiusKm": 2.5,
+        "schedule": {
+          "daysOfWeek": [1],
+          "startHour": 9,
+          "startMinute": 0,
+          "endHour": 18,
+          "endMinute": 0
+        }
+      },
+      "expectedActive": true,
+      "expectedScheduleAllows": true,
+      "expectedRepeatAllows": true
+    },
+    {
+      "name": "overnight schedule Monday 22:00-06:00 allows Tuesday 02:00 IST spillover",
+      "nowMs": 1794861000000,
+      "tzOffsetMinutes": 330,
+      "insideZone": false,
+      "nudge": {
+        "id": "elig_2",
+        "senderUid": "alice",
+        "recipientUid": "bob",
+        "status": "active",
+        "enabled": true,
+        "repeatMode": "once_per_day",
+        "timezoneOffsetMinutes": 330,
+        "triggerLatitude": 12.9716,
+        "triggerLongitude": 77.5946,
+        "radiusKm": 2.5,
+        "schedule": {
+          "daysOfWeek": [1],
+          "startHour": 22,
+          "startMinute": 0,
+          "endHour": 6,
+          "endMinute": 0
+        }
+      },
+      "expectedActive": true,
+      "expectedScheduleAllows": true,
+      "expectedRepeatAllows": true
+    },
+    {
+      "name": "once_per_day blocked on same local day index and allowed next day",
+      "nowMs": 1794821400000,
+      "tzOffsetMinutes": 330,
+      "insideZone": false,
+      "nudge": {
+        "id": "elig_3",
+        "senderUid": "alice",
+        "recipientUid": "bob",
+        "status": "active",
+        "enabled": true,
+        "repeatMode": "once_per_day",
+        "timezoneOffsetMinutes": 330,
+        "lastTriggeredDayIndex": 20773,
+        "lastTriggeredDate": "2026-11-16",
+        "triggerLatitude": 12.9716,
+        "triggerLongitude": 77.5946,
+        "radiusKm": 2.5
+      },
+      "expectedActive": true,
+      "expectedScheduleAllows": true,
+      "expectedRepeatAllows": false
+    },
+    {
+      "name": "multiple_per_day blocked while still insideZone even after cooldown",
+      "nowMs": 1794821400000,
+      "tzOffsetMinutes": 330,
+      "insideZone": true,
+      "nudge": {
+        "id": "elig_4",
+        "senderUid": "alice",
+        "recipientUid": "bob",
+        "status": "active",
+        "enabled": true,
+        "repeatMode": "multiple_per_day",
+        "cooldownMinutes": 15,
+        "requireExitBeforeRetrigger": true,
+        "lastTriggeredAtMs": 1794810000000,
+        "triggerLatitude": 12.9716,
+        "triggerLongitude": 77.5946,
+        "radiusKm": 2.5
+      },
+      "expectedActive": true,
+      "expectedScheduleAllows": true,
+      "expectedRepeatAllows": false
+    },
+    {
+      "name": "today-only pause blocks today and resumes automatically on next local calendar day",
+      "nowMs": 1794855600000,
+      "tzOffsetMinutes": 330,
+      "insideZone": false,
+      "nudge": {
+        "id": "elig_5",
+        "senderUid": "alice",
+        "recipientUid": "bob",
+        "status": "active",
+        "enabled": false,
+        "disableMode": "today",
+        "disabledUntilDate": "2026-11-16",
+        "disabledUntil": 1794853800000,
+        "repeatMode": "once_per_day",
+        "triggerLatitude": 12.9716,
+        "triggerLongitude": 77.5946,
+        "radiusKm": 2.5
+      },
+      "expectedActive": true,
+      "expectedScheduleAllows": true,
+      "expectedRepeatAllows": true
+    },
+    {
+      "name": "once_per_day nudge carrying legacy status triggered from an earlier day remains eligible",
+      "nowMs": 1796100600000,
+      "tzOffsetMinutes": 330,
+      "insideZone": false,
+      "nudge": {
+        "id": "5emSq5brHrm9SAfaiULB",
+        "senderUid": "alice",
+        "recipientUid": "bob",
+        "status": "triggered",
+        "enabled": true,
+        "repeatMode": "once_per_day",
+        "timezoneOffsetMinutes": 330,
+        "lastTriggeredDayIndex": 20774,
+        "lastTriggeredDate": "2026-11-17",
+        "lastTriggeredAtMs": 1794927568236,
+        "triggerLatitude": 12.983431,
+        "triggerLongitude": 80.193433,
+        "radiusKm": 2.5,
+        "schedule": {
+          "daysOfWeek": [1, 2, 3, 4, 5, 6]
+        }
+      },
+      "expectedActive": true,
+      "expectedScheduleAllows": true,
+      "expectedRepeatAllows": true
+    }
+  ]
+}

@@ -25,12 +25,16 @@ function fnv1a64(str) {
   return `${part1}${part2}`;
 }
 
+export const TRIGGER_BUCKET_MS = 60 * 1000;
+
 /**
- * Creates a deterministic trigger event ID from nudgeId + enterTime.
- * This prevents duplicate triggers from multiple geofence events or app restarts.
+ * Creates a deterministic episode-bucketed trigger event ID from nudgeId + 60s enterTime bucket.
+ * Ensures OS geofence transitions and follow-up checks within the same minute converge on one ID,
+ * matching NudgrTriggerPolicy.generateTriggerEventId in native Kotlin.
  */
 export function generateTriggerEventId(nudgeId, enterTime) {
-  const data = `${nudgeId}:${enterTime}`;
+  const bucket = Math.floor(Number(enterTime) / TRIGGER_BUCKET_MS);
+  const data = `${nudgeId}:${bucket}`;
   return `trig_${fnv1a64(data)}`;
 }
 
@@ -89,9 +93,15 @@ export async function createTriggerEvent(nudgeId, params = {}) {
       const enterDate = new Date(enterTime);
 
       // Recheck live document: a cached ENTER can race a pause/cancel or schedule boundary.
+      // Repeating nudges ('once_per_day', 'multiple_per_day') may carry legacy status 'triggered'/'completed'
+      // from pre-cutover triggers while remaining enabled; isNudgeActive + canTriggerByRepeatPolicy gate eligibility.
+      const statusAllowed =
+        repeatMode === REPEAT_MODE.ONCE
+          ? ['active', 'scheduled'].includes(nudgeData.status)
+          : ['active', 'scheduled', 'triggered', 'completed'].includes(nudgeData.status);
       if (
         nudgeData.senderUid !== currentUid ||
-        !['active', 'scheduled'].includes(nudgeData.status) ||
+        !statusAllowed ||
         !isNudgeActive(nudgeData, enterDate) ||
         !scheduleAllows(nudgeData, enterDate) ||
         (params.recipientUid && params.recipientUid !== nudgeData.recipientUid)
@@ -143,10 +153,14 @@ export async function createTriggerEvent(nudgeId, params = {}) {
         updatedAt: getServerTimestamp(),
       };
 
+      const resolvedTzMin =
+        typeof nudgeData.timezoneOffsetMinutes === 'number'
+          ? nudgeData.timezoneOffsetMinutes
+          : -enterDate.getTimezoneOffset();
       const todayStr = typeof localDateKey === 'function' ? localDateKey(enterDate) : null;
       const dayIdx =
         typeof localDayIndex === 'function'
-          ? localDayIndex(enterTime, nudgeData.timezoneOffsetMinutes)
+          ? localDayIndex(enterTime, resolvedTzMin)
           : null;
 
       transaction.set(ref, triggerData);
@@ -155,6 +169,7 @@ export async function createTriggerEvent(nudgeId, params = {}) {
         lastTriggeredAt: getServerTimestamp(),
         lastTriggerEventId: triggerEventId,
         lastTriggerExpiresAtMs: observedAtMs + 300000,
+        timezoneOffsetMinutes: resolvedTzMin,
         ...(todayStr ? { lastTriggeredDate: todayStr } : {}),
         ...(typeof dayIdx === 'number' ? { lastTriggeredDayIndex: dayIdx } : {}),
         ...(nudgeData.recipientHidden ? { recipientHidden: false } : {}),

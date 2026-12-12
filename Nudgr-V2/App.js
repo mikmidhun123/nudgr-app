@@ -26,6 +26,8 @@ import {
 } from './src/fcm/tokens';
 import { attachFcmListeners } from './src/fcm/delivery';
 import { startTriggerEngine } from './src/location/triggerEngine';
+import { stopSenderGeofences } from './src/location/backgroundGeofence';
+import { clearSenderPlan } from './src/location/scheduledSender';
 import {
   getInitialNativeAction,
   clearNativeAccountState,
@@ -322,6 +324,8 @@ function NudgrApp() {
         pendingIncomingRef.current = null;
         dismissIncoming();
         clearNativeAccountState();
+        stopSenderGeofences(previousUid).catch(() => {});
+        clearSenderPlan(previousUid).catch(() => {});
         stopNudgeMessage().catch(() => {});
       }
       if (!firebaseUser) {

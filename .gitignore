@@ -7,6 +7,7 @@ web-build/
 # Android / Gradle
 .gradle/
 **/build/
+**/.cxx/
 local.properties
 
 # IDE
@@ -29,6 +30,8 @@ Nudgr-V2/evidence/
 # Secrets / signing keys
 .env
 .env.*
+*service-account*.json
+*firebase-adminsdk*.json
 *.jks
 *.keystore
 *.p12

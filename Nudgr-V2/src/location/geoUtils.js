@@ -16,11 +16,32 @@ export const REPEAT_MODE = {
 };
 
 /**
- * Formats a Date into 'YYYY-MM-DD' in local calendar time.
+ * Formats a Date into 'YYYY-MM-DD' in local calendar time (or an explicit UTC offset in minutes).
  */
-export function localDateKey(date = new Date()) {
+export function localDateKey(date = new Date(), tzOffsetMinutes = null) {
   const d = date instanceof Date ? date : new Date(date);
+  if (typeof tzOffsetMinutes === 'number' && Number.isFinite(tzOffsetMinutes)) {
+    const shifted = new Date(d.getTime() + tzOffsetMinutes * 60000);
+    return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, '0')}-${String(shifted.getUTCDate()).padStart(2, '0')}`;
+  }
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function localWallClock(date, tzOffsetMinutes = null) {
+  const d = date instanceof Date ? date : new Date(date);
+  if (typeof tzOffsetMinutes === 'number' && Number.isFinite(tzOffsetMinutes)) {
+    const shifted = new Date(d.getTime() + tzOffsetMinutes * 60000);
+    return {
+      dayOfWeek: shifted.getUTCDay(),
+      hours: shifted.getUTCHours(),
+      minutes: shifted.getUTCMinutes(),
+    };
+  }
+  return {
+    dayOfWeek: d.getDay(),
+    hours: d.getHours(),
+    minutes: d.getMinutes(),
+  };
 }
 
 /**
@@ -103,7 +124,7 @@ export function isCooldownActive(nudge, cooldownMs = DEFAULT_COOLDOWN_MS, nowMs 
  * - endHour/endMinute (supports both same-day and overnight windows)
  * - daysOfWeek (array of 0=Sun..6=Sat)
  */
-export function scheduleAllows(nudge, now = new Date()) {
+export function scheduleAllows(nudge, now = new Date(), tzOffsetMinutes = null) {
   if (!nudge) return false;
   const s = nudge.schedule;
   if (!s) return true;
@@ -134,10 +155,11 @@ export function scheduleAllows(nudge, now = new Date()) {
   const endHour = typeof s.endHour === 'number' ? s.endHour : null;
   const endMinute = typeof s.endMinute === 'number' ? s.endMinute : 59;
 
-  let effectiveDayOfWeek = d.getDay();
+  const clock = localWallClock(d, tzOffsetMinutes);
+  let effectiveDayOfWeek = clock.dayOfWeek;
 
   if (startHour !== null) {
-    const currentMinutes = d.getHours() * 60 + d.getMinutes();
+    const currentMinutes = clock.hours * 60 + clock.minutes;
     const startMinutes = startHour * 60 + startMinute;
 
     if (endHour !== null) {
@@ -154,7 +176,7 @@ export function scheduleAllows(nudge, now = new Date()) {
         }
         // Post-midnight spillover belongs to the previous day's schedule
         if (currentMinutes <= endMinutes) {
-          effectiveDayOfWeek = (d.getDay() + 6) % 7;
+          effectiveDayOfWeek = (clock.dayOfWeek + 6) % 7;
         }
       }
     } else if (currentMinutes < startMinutes) {
@@ -177,9 +199,10 @@ export function scheduleAllows(nudge, now = new Date()) {
  * @param {object} nudge - The Nudgr document
  * @param {Date} [now=new Date()] - Current time
  * @param {boolean} [insideZone=false] - Whether the sender is already recorded inside the geofence
+ * @param {number|null} [tzOffsetMinutes=null] - Optional explicit UTC offset in minutes
  * @returns {boolean}
  */
-export function canTriggerByRepeatPolicy(nudge, now = new Date(), insideZone = false) {
+export function canTriggerByRepeatPolicy(nudge, now = new Date(), insideZone = false, tzOffsetMinutes = null) {
   if (!nudge) return false;
   if (nudge.status === 'cancelled') return false;
 
@@ -195,16 +218,20 @@ export function canTriggerByRepeatPolicy(nudge, now = new Date(), insideZone = f
   }
 
   if (mode === REPEAT_MODE.ONCE_PER_DAY) {
-    const todayStr = localDateKey(d);
+    const todayStr = localDateKey(d, tzOffsetMinutes);
     if (nudge.lastTriggeredDate === todayStr) {
       return false;
     }
-    const todayIdx = localDayIndex(nowMs, nudge.timezoneOffsetMinutes);
+    const effectiveTz =
+      typeof nudge.timezoneOffsetMinutes === 'number' && Number.isFinite(nudge.timezoneOffsetMinutes)
+        ? nudge.timezoneOffsetMinutes
+        : tzOffsetMinutes;
+    const todayIdx = localDayIndex(nowMs, effectiveTz);
     if (typeof nudge.lastTriggeredDayIndex === 'number' && nudge.lastTriggeredDayIndex === todayIdx) {
       return false;
     }
     const lastMs = extractTimestampMs(nudge.lastTriggeredAt);
-    if (lastMs && localDateKey(new Date(lastMs)) === todayStr) {
+    if (lastMs && localDateKey(new Date(lastMs), tzOffsetMinutes) === todayStr) {
       return false;
     }
     return true;
@@ -222,6 +249,34 @@ export function canTriggerByRepeatPolicy(nudge, now = new Date(), insideZone = f
   }
 
   return !isCooldownActive(nudge, DEFAULT_COOLDOWN_MS, nowMs);
+}
+
+/**
+ * Computes whether the device is within the Nudgr's configured radius plus bounded GPS accuracy tolerance.
+ * Matches NudgrTriggerPolicy.isWithinRadiusWithTolerance in native Kotlin.
+ */
+export function isWithinRadiusWithTolerance(nudge, coords, isMatchingRegion = false) {
+  if (
+    !coords ||
+    typeof coords.latitude !== 'number' ||
+    typeof coords.longitude !== 'number' ||
+    typeof nudge?.triggerLatitude !== 'number' ||
+    typeof nudge?.triggerLongitude !== 'number' ||
+    typeof nudge?.radiusKm !== 'number'
+  ) {
+    return false;
+  }
+  const distance = calculateDistanceMeters(
+    coords.latitude,
+    coords.longitude,
+    nudge.triggerLatitude,
+    nudge.triggerLongitude
+  );
+  const radiusMeters = nudge.radiusKm * 1000;
+  const safeAcc = typeof coords.accuracy === 'number' && Number.isFinite(coords.accuracy) && coords.accuracy > 0 ? coords.accuracy : 0;
+  const minTol = isMatchingRegion ? 150 : 50;
+  const tolerance = Math.min(Math.max(safeAcc, minTol), 800);
+  return distance <= radiusMeters + tolerance;
 }
 
 /**

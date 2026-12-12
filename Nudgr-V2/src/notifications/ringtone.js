@@ -1,7 +1,8 @@
 import { Audio } from '../voice/audio';
-import { Platform } from 'react-native';
+import { NativeModules, Platform } from 'react-native';
 
 let ringtoneSound = null;
+let usingNativeRingtone = false;
 let isPlaying = false;
 let startOperation = null;
 
@@ -12,12 +13,26 @@ let startOperation = null;
  */
 let generation = 0;
 export async function startRingtone() {
-  if (isPlaying && ringtoneSound) return true;
+  if (isPlaying && (ringtoneSound || usingNativeRingtone)) return true;
   if (startOperation) return startOperation;
   const ownGeneration = ++generation;
   const operation = (async () => {
     let sound;
     try {
+      const nativeModule = Platform.OS === 'android' ? NativeModules?.NudgrNativeModule : null;
+      if (nativeModule?.startSystemRingtone) {
+        const nativeStarted = await nativeModule.startSystemRingtone();
+        if (generation !== ownGeneration) {
+          await nativeModule.stopSystemRingtone?.().catch(() => {});
+          return false;
+        }
+        if (nativeStarted) {
+          usingNativeRingtone = true;
+          isPlaying = true;
+          return true;
+        }
+      }
+
       await Audio.setAudioModeAsync({ playsInSilentModeIOS: true, staysActiveInBackground: true,
         shouldDuckAndroid: false, playThroughEarpieceAndroid: false });
       if (generation !== ownGeneration) return false;
@@ -32,7 +47,7 @@ export async function startRingtone() {
       return true;
     } catch (error) {
       await sound?.unloadAsync().catch(() => {});
-      if (generation === ownGeneration) { ringtoneSound = null; isPlaying = false; }
+      if (generation === ownGeneration) { ringtoneSound = null; usingNativeRingtone = false; isPlaying = false; }
       if (__DEV__) console.warn('[ringtone:start]', error.message);
       return false;
     }
@@ -45,9 +60,14 @@ export async function startRingtone() {
 export async function stopRingtone() {
   generation += 1;
   startOperation = null;
+  const wasNative = usingNativeRingtone;
+  usingNativeRingtone = false;
   const sound = ringtoneSound;
   ringtoneSound = null;
   isPlaying = false;
+  if ((wasNative || Platform.OS === 'android') && NativeModules?.NudgrNativeModule?.stopSystemRingtone) {
+    await NativeModules.NudgrNativeModule.stopSystemRingtone().catch(() => {});
+  }
   if (!sound) return;
   try { await sound.stopAsync(); } catch (_) { /* Unload still releases the player. */ }
   await sound.unloadAsync().catch(() => {});

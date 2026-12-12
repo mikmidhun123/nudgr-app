@@ -35,8 +35,9 @@ class NudgrNotificationActionReceiver : BroadcastReceiver() {
             else if (incoming.optString("state") == "missed") "missed" else "declined"
         NudgrIncomingState.set(context, nudgeId, state)
 
-        // 1. Cancel the native notification immediately
+        // 1. Cancel the native notification and stop any active foreground ringtone immediately
         NudgrNotificationHelper.cancelNotification(context, nudgeId)
+        NudgrRingtonePlayer.stop()
 
         // 2. Stop vibration
         cancelVibration(context)

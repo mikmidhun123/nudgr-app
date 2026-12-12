@@ -12,7 +12,7 @@ export const NUDGR_SENT_CHANNEL_ID = 'nudgr_sent';
 // Bump this whenever incoming-call channel settings change. Android channels
 // are immutable after their first creation, so reusing an older id preserves
 // a broken sound/vibration setup forever on installed devices.
-export const NUDGR_CALLS_CHANNEL_ID = 'nudgr_calls_v3';
+export const NUDGR_CALLS_CHANNEL_ID = 'nudgr_calls_v5';
 export const NUDGR_DEFAULT_CHANNEL_ID = 'default';
 export const NUDGR_TEST_CHANNEL_ID = 'nudgr-test';
 export const NUDGR_INCOMING_CATEGORY = 'nudgr_incoming';
@@ -113,18 +113,10 @@ export async function setupNotificationChannels() {
         showBadge: true,
       });
 
-      // Channel 2: Call-style incoming alerts with custom ringtone
-      await Notifications.setNotificationChannelAsync(NUDGR_CALLS_CHANNEL_ID, {
-        name: 'Nudgr Incoming Calls',
-        description: 'Incoming Nudgr call-like alerts with ringtone',
-        importance: Notifications.AndroidImportance.MAX,
-        vibrationPattern: [0, 800, 200, 800],
-        lightColor: '#2e7d32',
-        lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
-        sound: 'ringtone.mp3',
-        enableVibrate: true,
-        showBadge: true,
-      });
+      // NOTE: NUDGR_CALLS_CHANNEL_ID ('nudgr_calls_v5') is intentionally NOT created here on Android!
+      // Native MainApplication + NudgrNotificationHelper own 'nudgr_calls_v5' exclusively so its
+      // sound stays bound to the recipient's configured phone ringtone (DEFAULT_RINGTONE_URI) and
+      // AudioAttributes stay locked to USAGE_NOTIFICATION_RINGTONE (Android channels are immutable once created).
 
       // Channel 3: Fallback default channel
       await Notifications.setNotificationChannelAsync(NUDGR_DEFAULT_CHANNEL_ID, {
@@ -174,9 +166,7 @@ export async function setupNotificationChannels() {
         identifier: 'DECLINE',
         buttonTitle: 'Decline',
         options: {
-          // Foregrounding ensures the response handler can clear the
-          // notification/state even when Android reclaimed the app process.
-          opensAppToForeground: true,
+          opensAppToForeground: false,
         },
       },
     ]);
@@ -199,7 +189,7 @@ export async function showLocalNudgeNotification(nudge) {
 
   const senderName = nudge.senderName || 'Someone';
   const title = `Nudgr from ${senderName}`;
-  const body = nudge.message || 'You arrived at your Nudgr location!';
+  const body = nudge.message || `${senderName} arrived at the Nudgr destination`;
 
   console.log('[NOTIFICATION_DEBUG] Scheduling local nudge notification for:', nudge.id, 'title:', title);
 
@@ -279,11 +269,11 @@ export async function showSenderNudgeTriggeredNotification({
   const heading = statusText
     ? statusText
     : nudgeTitle
-    ? `Nudgr sent: ${nudgeTitle}`
-    : `Nudgr sent to ${targetName}`;
+    ? `Arrived: ${nudgeTitle}`
+    : `Arrived · Sending to ${targetName}`;
   const body = statusText
     ? `Location alarm for ${targetName}${place}`
-    : `Triggered${place} · Ringing ${targetName}'s phone now`;
+    : `Triggered${place} · Dispatching alert to ${targetName}...`;
 
   const identifier = triggerEventId ? `nudgr_sent_${triggerEventId}` : `nudgr_sent_${nudgeId}`;
 

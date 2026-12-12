@@ -114,7 +114,12 @@ try {
     $sourceNewerThanApk = $false
     if (-not $ApkPath -and (Test-Path -LiteralPath $unsignedApkPath -PathType Leaf)) {
         $apkTime = (Get-Item -LiteralPath $unsignedApkPath).LastWriteTimeUtc
-        $srcPaths = @((Join-Path $appRoot 'App.js'), (Join-Path $appRoot 'src'))
+        $srcPaths = @(
+            (Join-Path $appRoot 'App.js'),
+            (Join-Path $appRoot 'src'),
+            (Join-Path $androidDir 'app\src'),
+            (Join-Path $androidDir 'app\build.gradle')
+        )
         $newerFile = Get-ChildItem -LiteralPath $srcPaths -Recurse -File -ErrorAction SilentlyContinue |
             Where-Object { $_.LastWriteTimeUtc -gt $apkTime } |
             Select-Object -First 1

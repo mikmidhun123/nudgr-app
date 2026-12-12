@@ -200,7 +200,7 @@ service cloud.firestore {
         let cooldownMins = parent.get('cooldownMinutes', 30) is number && parent.get('cooldownMinutes', 30) >= 5 ? parent.get('cooldownMinutes', 30) : 30;
         let tzOffsetMs = (parent.get('timezoneOffsetMinutes', 0) is number ? parent.get('timezoneOffsetMinutes', 0) : 0) * 60000;
         let todayDayIdx = int((request.time.toMillis() + tzOffsetMs) / 86400000);
-        return parent.status in ['active', 'scheduled']
+        return (repeatMode == 'once' ? parent.status in ['active', 'scheduled'] : parent.status in ['active', 'scheduled', 'triggered', 'completed'])
           && (parent.get('schedule', null) == null
             || (parent.schedule.get('activeAfter', 0) <= request.time.toMillis()
               && (parent.schedule.get('expiresAt', null) == null || parent.schedule.expiresAt > request.time.toMillis())))

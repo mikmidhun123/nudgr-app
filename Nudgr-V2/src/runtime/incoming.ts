@@ -1,4 +1,5 @@
 export const DELIVERY_TTL_MS = 300000;
+export const MAX_CLOCK_SKEW_MS = 300000;
 export type IncomingPayload = {
   nudgeId: string; triggerEventId: string; recipientUid: string;
   senderName: string; message: string; expiresAt: number;
@@ -27,7 +28,7 @@ export function parseIncoming(data: Record<string, unknown> | undefined, uid: st
   if (!validId(triggerEventId)) return null;
   const expiresAt = data.expiresAt === undefined ? timestampMillis(sentTime) + DELIVERY_TTL_MS
     : typeof data.expiresAt === 'string' || typeof data.expiresAt === 'number' ? Number(data.expiresAt) : 0;
-  if (!Number.isFinite(expiresAt) || expiresAt <= now || expiresAt > now + DELIVERY_TTL_MS + 30000) return null;
+  if (!Number.isFinite(expiresAt) || expiresAt <= now || expiresAt > now + DELIVERY_TTL_MS + MAX_CLOCK_SKEW_MS) return null;
   return { nudgeId: data.nudgeId, triggerEventId, recipientUid: uid, expiresAt,
     senderName: typeof data.senderName === 'string' ? data.senderName.slice(0, 100) : 'Someone',
     message: typeof data.message === 'string' ? data.message : 'Incoming Nudgr' };

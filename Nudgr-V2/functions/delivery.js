@@ -40,7 +40,7 @@ function createDelivery({ getFirestore, getMessaging, FieldValue, logger, now = 
     const [user, devices] = await Promise.all([userRef.get(), userRef.collection('devices').get()]);
     const deviceRecords = devices.docs || [];
     const registered = new Set(deviceRecords.map(doc => doc.data().fcmToken).filter(Boolean));
-    const tokenDevices = new Map(), groups = new Map();
+    const tokenDevices = new Map(), tokenPlatforms = new Map(), groups = new Map();
     for (const doc of deviceRecords) {
       const data = doc.data();
       if (typeof data.fcmToken !== 'string' || !data.fcmToken) continue;
@@ -54,13 +54,20 @@ function createDelivery({ getFirestore, getMessaging, FieldValue, logger, now = 
         const data = doc.data(), updatedAt = millis(data.updatedAt);
         return data.enabled !== false && (!installations.length || data.platform !== 'android' || !updatedAt || updatedAt > now() - STALE_DEVICE_MS);
       });
-      if (enabled.length) tokenDevices.set(token, enabled.map(doc => doc.ref));
+      if (enabled.length) {
+        tokenDevices.set(token, enabled.map(doc => doc.ref));
+        const isIos = enabled.some(doc => doc.data().platform === 'ios');
+        tokenPlatforms.set(token, isIos ? 'ios' : 'android');
+      }
     }
-    // Private legacy records preserve delivery during the staged client upgrade.
+    // Private legacy records preserve delivery during rollout; Nudgr is Android-primary unless registered as iOS.
     for (const [token, active] of Object.entries(user.data()?.fcmTokens || {})) {
-      if (active && token && !registered.has(token)) tokenDevices.set(token, []);
+      if (active && token && !registered.has(token)) {
+        tokenDevices.set(token, []);
+        tokenPlatforms.set(token, 'android');
+      }
     }
-    return { userRef, tokenDevices };
+    return { userRef, tokenDevices, tokenPlatforms };
   }
 
   async function cleanup(userRef, tokenDevices, tokens) {
@@ -80,6 +87,27 @@ function createDelivery({ getFirestore, getMessaging, FieldValue, logger, now = 
     } catch (failure) {
       logger.warn(`[FCM_TOKEN_CLEANUP_FAILED] error=${failure.code || 'unknown'}`);
     }
+  }
+
+  function buildPayload(platform, batch, data, senderName, ttlMs, expiresAtMs) {
+    if (platform === 'ios') {
+      return {
+        notification: { title: '📍 Nudgr', body: `${senderName} sent you a Nudgr` },
+        data,
+        tokens: batch,
+        apns: {
+          headers: { 'apns-priority': '10', 'apns-expiration': String(Math.floor(expiresAtMs / 1000)) },
+          payload: { aps: { contentAvailable: true, sound: 'ringtone.mp3', category: 'nudgr_incoming' } },
+        },
+      };
+    }
+    // Android: pure high-priority data-only FCM with NO notification block and NO server-hardcoded channelId.
+    // Guarantees NudgrFirebaseMessagingService.onMessageReceived wakes natively on Phone B without GMS tray hijacking.
+    return {
+      data,
+      tokens: batch,
+      android: { priority: 'high', ttl: ttlMs },
+    };
   }
 
   async function deliver(snap, context) {
@@ -124,7 +152,11 @@ function createDelivery({ getFirestore, getMessaging, FieldValue, logger, now = 
       if (claim.senderUid !== nudge.senderUid || claim.recipientUid !== nudge.recipientUid || claim.nudgeId !== nudgeId) {
         throw Object.assign(new Error(), { code: 'TRIGGER_IDENTITY_MISMATCH' });
       }
-      if (!['active', 'scheduled', 'triggered'].includes(nudge.status) ||
+      const allowedStatuses =
+        nudge.repeatMode && nudge.repeatMode !== 'once'
+          ? ['active', 'scheduled', 'triggered', 'completed']
+          : ['active', 'scheduled', 'triggered'];
+      if (!allowedStatuses.includes(nudge.status) ||
           (nudge.enabled === false && !(nudge.disableMode === 'today' && nudge.disabledUntil <= now())) ||
           (typeof nudge.schedule?.activeAfter === 'number' && nudge.schedule.activeAfter > now())) {
         throw Object.assign(new Error(), { code: 'NUDGR_INACTIVE' });
@@ -136,7 +168,7 @@ function createDelivery({ getFirestore, getMessaging, FieldValue, logger, now = 
           !pair.every(uid => connection.data().users?.includes(uid))) {
         throw Object.assign(new Error(), { code: 'CONNECTION_VERIFICATION_REQUIRED' });
       }
-      const { userRef, tokenDevices } = await recipients(nudge.recipientUid);
+      const { userRef, tokenDevices, tokenPlatforms } = await recipients(nudge.recipientUid);
       const allTokens = [...tokenDevices.keys()];
       allTokens.forEach(token => targets.add(hash(token)));
       const tokens = allTokens.filter(token => !accepted.has(hash(token)));
@@ -144,55 +176,60 @@ function createDelivery({ getFirestore, getMessaging, FieldValue, logger, now = 
         throw Object.assign(new Error(), { code: 'RECIPIENT_TOKEN_MISSING' });
       }
       const senderName = clipUtf8(nudge.senderName || 'Someone', 160);
+      const data = {
+        nudgeId,
+        triggerEventId,
+        type: 'nudge_incoming',
+        senderUid: nudge.senderUid,
+        recipientUid: nudge.recipientUid,
+        senderName,
+        message: clipUtf8(nudge.message || 'Incoming Nudgr', 1000),
+        expiresAt: String(claim.expiresAtMs),
+      };
       const invalid = [];
-      for (let offset = 0; offset < tokens.length; offset += 500) {
-        if (claim.expiresAtMs <= now()) break;
-        const batch = tokens.slice(offset, offset + 500);
-        const payload = {
-          notification: { title: '📍 Nudgr', body: `${senderName} sent you a Nudgr` },
-          data: { nudgeId, triggerEventId, type: 'nudge_incoming', senderUid: nudge.senderUid,
-            recipientUid: nudge.recipientUid, senderName, message: clipUtf8(nudge.message || 'Incoming Nudgr', 1000),
-            expiresAt: String(claim.expiresAtMs) },
-          tokens: batch,
-          android: { priority: 'high', ttl: Math.max(0, claim.expiresAtMs - now()), notification: {
-            channelId: 'nudgr_calls_v3', sound: 'ringtone', defaultSound: false, defaultVibrateTimings: false,
-            priority: 'max', visibility: 'private', vibrateTimingsMillis: [0, 800, 200, 800], tag: `nudgr_${nudgeId}`,
-          } },
-          apns: { headers: { 'apns-priority': '10', 'apns-expiration': String(Math.floor(claim.expiresAtMs / 1000)) },
-            payload: { aps: { contentAvailable: true, sound: 'ringtone.mp3', category: 'nudgr_incoming' } } },
-        };
-        logger.info(`[BACKEND_SEND_STARTED] nudgeId=${nudgeId} triggerEventId=${triggerEventId} tokenCount=${batch.length}`);
-        try {
-          const result = await getMessaging().sendEachForMulticast(payload);
-          result.responses.forEach((response, index) => {
-            if (response.success) accepted.add(hash(batch[index]));
-            else {
-              const code = response.error?.code || 'messaging/unknown-error';
-              if (INVALID_TOKENS.has(code)) invalid.push(batch[index]);
-              else if (TRANSIENT_ERRORS.has(code)) retry = true;
-              failureCode = code;
-            }
-          });
-        } catch (failure) {
-          failureCode = failure.code || 'FCM_SEND_FAILED';
-          const transient = TRANSIENT_ERRORS.has(failureCode);
-          retry = retry || transient;
-          if (!transient) break;
-        }
-        // Preserve accepted hashes before continuing another 500-token batch.
-        // A transport crash before this write can replay FCM; device trigger-ID
-        // deduplication is still required because FCM and Firestore aren't atomic.
-        const renewed = await db().runTransaction(async transaction => {
-          const current = await transaction.get(snap.ref);
-          if (current.exists && current.data().deliveryLeaseId === leaseId) {
-            const leaseUntilMs = Math.min(now() + LEASE_MS, claim.expiresAtMs);
-            transaction.update(snap.ref, { acceptedTokenHashes: [...accepted], targetTokenHashes: [...targets],
-              leaseUntilMs, nextAttemptAtMs: leaseUntilMs });
-            return true;
+
+      const byPlatform = {
+        android: tokens.filter(t => tokenPlatforms.get(t) !== 'ios'),
+        ios: tokens.filter(t => tokenPlatforms.get(t) === 'ios'),
+      };
+
+      for (const platform of ['android', 'ios']) {
+        const list = byPlatform[platform];
+        for (let offset = 0; offset < list.length; offset += 500) {
+          if (claim.expiresAtMs <= now()) break;
+          const batch = list.slice(offset, offset + 500);
+          const ttlMs = Math.max(0, claim.expiresAtMs - now());
+          const payload = buildPayload(platform, batch, data, senderName, ttlMs, claim.expiresAtMs);
+          logger.info(`[BACKEND_SEND_STARTED] nudgeId=${nudgeId} triggerEventId=${triggerEventId} platform=${platform} tokenCount=${batch.length}`);
+          try {
+            const result = await getMessaging().sendEachForMulticast(payload);
+            result.responses.forEach((response, index) => {
+              if (response.success) accepted.add(hash(batch[index]));
+              else {
+                const code = response.error?.code || 'messaging/unknown-error';
+                if (INVALID_TOKENS.has(code)) invalid.push(batch[index]);
+                else if (TRANSIENT_ERRORS.has(code)) retry = true;
+                failureCode = code;
+              }
+            });
+          } catch (failure) {
+            failureCode = failure.code || 'FCM_SEND_FAILED';
+            const transient = TRANSIENT_ERRORS.has(failureCode);
+            retry = retry || transient;
+            if (!transient) break;
           }
-          return false;
-        });
-        if (!renewed) return null;
+          const renewed = await db().runTransaction(async transaction => {
+            const current = await transaction.get(snap.ref);
+            if (current.exists && current.data().deliveryLeaseId === leaseId) {
+              const leaseUntilMs = Math.min(now() + LEASE_MS, claim.expiresAtMs);
+              transaction.update(snap.ref, { acceptedTokenHashes: [...accepted], targetTokenHashes: [...targets],
+                leaseUntilMs, nextAttemptAtMs: leaseUntilMs });
+              return true;
+            }
+            return false;
+          });
+          if (!renewed) return null;
+        }
       }
       await complete();
       await cleanup(userRef, tokenDevices, invalid);
@@ -225,7 +262,6 @@ function createDelivery({ getFirestore, getMessaging, FieldValue, logger, now = 
       group.where('deliveryPending', '==', true).where('nextAttemptAtMs', '<=', now()).limit(100).get(),
     ]);
     const unique = new Map([...created.docs, ...due.docs].map(doc => [doc.ref.path, doc]));
-    // Bound concurrency to avoid an unbounded retry burst.
     const documents = [...unique.values()];
     for (let offset = 0; offset < documents.length; offset += 10) {
       await Promise.all(documents.slice(offset, offset + 10).map(doc => deliver(doc, {
@@ -234,6 +270,7 @@ function createDelivery({ getFirestore, getMessaging, FieldValue, logger, now = 
     }
     return null;
   }
+
   async function expireStaleDevices() {
     const cutoff = now() - STALE_DEVICE_MS;
     const candidates = await db().collectionGroup('devices').where('platform', '==', 'android').where('enabled', '==', true)
@@ -249,6 +286,7 @@ function createDelivery({ getFirestore, getMessaging, FieldValue, logger, now = 
     }
     return null;
   }
+
   return { deliver, retryDue, expireStaleDevices };
 }
 

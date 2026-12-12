@@ -330,3 +330,165 @@ test('evaluateSenderNudges enforces exit hysteresis on multiple_per_day and post
   assert.equal(triggerCount, 2);
   assert.equal(senderNotifications.length, 2);
 });
+
+test('createTriggerEvent fires repeating once_per_day/multiple_per_day nudges stuck in legacy triggered or completed status and heals status to active', async () => {
+  const nowMs = Date.now();
+  const twoDaysAgoMs = nowMs - 2 * 86400000;
+  const nudgeStore = new Map([
+    [
+      '5emSq5brHrm9SAfaiULB',
+      {
+        senderUid: 'alice',
+        recipientUid: 'bob',
+        status: 'triggered', // Exact legacy status left by pre-cutover updateNudgeOnTrigger
+        enabled: true,
+        repeatMode: 'once_per_day',
+        cooldownMinutes: 30,
+        requireExitBeforeRetrigger: true,
+        timezoneOffsetMinutes: 330,
+        lastTriggeredDate: '2026-11-17',
+        lastTriggeredDayIndex: Math.floor((twoDaysAgoMs + 330 * 60000) / 86400000),
+        lastTriggeredAt: { toMillis: () => twoDaysAgoMs },
+        schedule: { daysOfWeek: [0, 1, 2, 3, 4, 5, 6] },
+      },
+    ],
+  ]);
+  const triggerStore = new Map();
+
+  const db = {
+    collection: (colName) => {
+      assert.equal(colName, 'nudges');
+      return {
+        doc: (nudgeId) => ({
+          get: async () => ({
+            exists: () => nudgeStore.has(nudgeId),
+            data: () => ({ ...nudgeStore.get(nudgeId) }),
+          }),
+          update: (fields) => {
+            nudgeStore.set(nudgeId, { ...nudgeStore.get(nudgeId), ...fields });
+          },
+          collection: (sub) => {
+            assert.equal(sub, 'triggerEvents');
+            return {
+              doc: (trigId) => ({
+                get: async () => ({
+                  exists: () => triggerStore.has(`${nudgeId}/${trigId}`),
+                  data: () => triggerStore.get(`${nudgeId}/${trigId}`),
+                }),
+                set: (data) => {
+                  triggerStore.set(`${nudgeId}/${trigId}`, data);
+                },
+              }),
+            };
+          },
+        }),
+      };
+    },
+    runTransaction: async (fn) =>
+      fn({
+        get: async (ref) => ref.get(),
+        set: (ref, data) => ref.set(data),
+        update: (ref, fields) => ref.update(fields),
+      }),
+  };
+
+  const firebaseMock = {
+    getAuth: () => ({ currentUser: { uid: 'alice' } }),
+    getFirestore: () => db,
+    getServerTimestamp: () => 'SERVER_TS',
+  };
+  const nudgesMod = loadJs('src/db/nudges.js', { '../firebase': firebaseMock });
+  const triggersMod = loadJs('src/db/triggers.js', {
+    '../firebase': firebaseMock,
+    './nudges': nudgesMod,
+    '../location/geoUtils': geo,
+  });
+
+  const res = await triggersMod.createTriggerEvent('5emSq5brHrm9SAfaiULB', {
+    senderUid: 'alice',
+    recipientUid: 'bob',
+    triggerLatitude: 12.983431,
+    triggerLongitude: 80.193433,
+    observedAtMs: nowMs,
+  });
+
+  assert.equal(res.created, true, 'once_per_day nudge with legacy status="triggered" must still fire on a new day');
+  assert.equal(nudgeStore.get('5emSq5brHrm9SAfaiULB').status, 'active', 'status must heal back to active');
+});
+
+test('startTriggerEngine re-syncs OS geofences on AppState active resume after user grants background location in Settings', async () => {
+  let appStateListener = null;
+  let permGranted = false;
+  let syncCalls = 0;
+  let forceFlags = [];
+
+  const engine = loadJs('src/location/triggerEngine.js', {
+    'react-native': {
+      NativeModules: {},
+      AppState: {
+        addEventListener: (event, cb) => {
+          if (event === 'change') appStateListener = cb;
+          return { remove: () => { appStateListener = null; } };
+        },
+      },
+    },
+    './geoUtils': geo,
+    'expo-location': {
+      Accuracy: { High: 4, Balanced: 3 },
+      getForegroundPermissionsAsync: async () => ({ status: permGranted ? 'granted' : 'denied' }),
+      watchPositionAsync: async () => ({ remove: () => {} }),
+      getCurrentPositionAsync: async () => null,
+      getLastKnownPositionAsync: async () => null,
+    },
+    './backgroundGeofence': {
+      registerGeofencesForNudges: async (nudges, _isCurrent, _reqPerm, forceReRegister) => {
+        syncCalls++;
+        forceFlags.push(Boolean(forceReRegister));
+        return permGranted
+          ? { success: nudges.length, failed: 0 }
+          : { success: 0, failed: nudges.length, reason: 'permission-denied' };
+      },
+      stopSenderGeofences: async () => {},
+      evaluateSenderNudges: async () => {},
+      areGeofencesActive: async () => permGranted && syncCalls >= 2,
+    },
+    '../db/nudges': {
+      NUDGE_STATUS: { SCHEDULED: 'scheduled', ACTIVE: 'active', TRIGGERED: 'triggered', COMPLETED: 'completed', CANCELLED: 'cancelled' },
+      NUDGE_DISABLE_MODE: { TODAY: 'today', MANUAL: 'manual' },
+      isNudgeActive: () => true,
+      updateNudge: async () => {},
+      subscribeSentNudges: (_uid, onNext) => {
+        setTimeout(() => {
+          onNext([
+            {
+              id: 'n1',
+              senderUid: 'alice',
+              recipientUid: 'bob',
+              status: 'active',
+              enabled: true,
+              repeatMode: 'once_per_day',
+              triggerLatitude: 12.98,
+              triggerLongitude: 80.19,
+              radiusKm: 2.5,
+            },
+          ]);
+        }, 0);
+        return () => {};
+      },
+    },
+  }, { setInterval: () => 1, clearInterval: () => {} });
+
+  const cleanup = engine.startTriggerEngine({ uid: 'alice' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(syncCalls, 1, 'initial snapshot attempted sync before permission granted');
+
+  // Simulate user granting "Allow all the time" in Android Settings and returning to app
+  permGranted = true;
+  assert.equal(typeof appStateListener, 'function', 'startTriggerEngine must subscribe to AppState changes');
+  await appStateListener('active');
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(syncCalls >= 2, true, 'AppState active must trigger geofence re-registration');
+  assert.equal(forceFlags[forceFlags.length - 1], true, 'Foreground resume must force Play Services re-assertion');
+  cleanup();
+});

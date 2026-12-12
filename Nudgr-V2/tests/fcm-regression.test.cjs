@@ -11,7 +11,7 @@ const incomingPolicy = {};
 vm.runInNewContext(require('typescript').transpileModule(fs.readFileSync(path.join(root, 'src/runtime/incoming.ts'), 'utf8'),
   { compilerOptions: { module: require('typescript').ModuleKind.CommonJS } }).outputText, { exports: incomingPolicy });
 
-function backend({ tokens = { testToken: true }, result, sendError, cleanupError } = {}) {
+function backend({ tokens = { testToken: true }, devices = [], result, sendError, cleanupError } = {}) {
   const event = { status: 'CREATED', nudgeId: 'nudge1', senderUid: 'sender', recipientUid: 'recipient' };
   const writes = [];
   const payloads = [];
@@ -25,7 +25,7 @@ function backend({ tokens = { testToken: true }, result, sendError, cleanupError
         async get() { return { exists: true, data: () => collection === 'nudges' ? nudge : collection === 'connections'
           ? { users: ['recipient', 'sender'], status: 'connected', verification: 'invitation-code' } : { fcmTokens: tokens } }; },
         async update() { if (cleanupError) throw cleanupError; },
-        collection() { return { get: async () => ({ docs: [] }) }; },
+        collection() { return { get: async () => ({ docs: devices.map(d => ({ id: d.deviceId, data: () => d, ref: { path: `devices/${d.deviceId}` } })) }) }; },
       }; } };
     },
     runTransaction(callback) {
@@ -70,30 +70,37 @@ function backend({ tokens = { testToken: true }, result, sendError, cleanupError
   return { run, event, writes, payloads, logs };
 }
 
-test('notification + data uses the installed Admin SDK schema and marks acceptance after send', async () => {
-  const fixture = backend();
+test('Android delivery sends high-priority data-only FCM while iOS preserves APNs alert', async () => {
+  const fixture = backend({
+    tokens: { androidLegacy: true },
+    devices: [{ deviceId: 'ios1', fcmToken: 'iosToken', platform: 'ios', enabled: true }],
+  });
   await fixture.run();
-  const payload = JSON.parse(JSON.stringify(fixture.payloads[0]));
-  assert.deepEqual(payload.notification, { title: '📍 Nudgr', body: 'Alice sent you a Nudgr' });
-  assert.deepEqual(payload.data, {
+  assert.equal(fixture.payloads.length, 2);
+  const androidPayload = JSON.parse(JSON.stringify(fixture.payloads[0]));
+  const iosPayload = JSON.parse(JSON.stringify(fixture.payloads[1]));
+
+  assert.equal(androidPayload.notification, undefined, 'Android FCM must be pure data-only so GMS never hijacks onMessageReceived');
+  assert.equal(androidPayload.android.notification, undefined);
+  assert.equal(androidPayload.android.priority, 'high');
+  assert.ok(androidPayload.android.ttl > 0 && androidPayload.android.ttl <= 300000);
+  assert.deepEqual(androidPayload.data, {
     nudgeId: 'nudge1', triggerEventId: 'trigger1', type: 'nudge_incoming',
     senderUid: 'sender', recipientUid: 'recipient', senderName: 'Alice', message: 'Hello',
     expiresAt: String(fixture.event.expiresAtMs),
   });
-  assert.equal(payload.android.priority, 'high');
-  assert.equal(payload.android.notification.channelId, 'nudgr_calls_v3');
-  assert.equal(payload.android.notification.tag, 'nudgr_nudge1');
-  assert.equal(payload.android.notification.sound, 'ringtone');
-  assert.equal(payload.android.notification.defaultSound, false);
-  assert.equal(payload.android.notification.defaultVibrateTimings, false);
+
+  assert.deepEqual(iosPayload.notification, { title: '📍 Nudgr', body: 'Alice sent you a Nudgr' });
+  assert.equal(iosPayload.apns.payload.aps.sound, 'ringtone.mp3');
+
   const { validateMessage } = require('../functions/node_modules/firebase-admin/lib/messaging/messaging-internal.js');
-  const { tokens, ...message } = payload;
-  validateMessage({ ...message, token: tokens[0] });
-  assert.equal(message.android.notification.notification_priority, 'PRIORITY_MAX');
-  assert.equal(message.android.notification.visibility, 'PRIVATE');
+  for (const p of [androidPayload, iosPayload]) {
+    const { tokens, ...message } = p;
+    validateMessage({ ...message, token: tokens[0] });
+  }
   assert.equal(fixture.event.status, 'FCM_SENT');
-  assert.equal(fixture.event.fcmSuccessCount, 1);
-  assert.ok(fixture.logs.every(log => !log.includes('testToken')));
+  assert.equal(fixture.event.fcmSuccessCount, 2);
+  assert.ok(fixture.logs.every(log => !log.includes('androidLegacy') && !log.includes('iosToken')));
 });
 
 test('backend loads with the installed Admin SDK modular exports', () => {
@@ -195,7 +202,7 @@ function notificationsFixture({ permissionError = false, incomingState = null, n
   return { exports, requests, categories, channels, dismissed, store, nativePosts, permissionRequests: () => permissionRequests };
 }
 
-test('legacy Expo fallback uses the call channel/actions and deduplicates', async () => {
+test('legacy Expo fallback uses nudgr_calls_v5 without poisoning native Android AudioAttributes', async () => {
   const fixture = notificationsFixture();
   const params = { nudgeId: 'nudge1', senderName: 'Alice', message: 'Hello' };
   await Promise.all([fixture.exports.showIncomingNudgeNotification(params), fixture.exports.showIncomingNudgeNotification(params)]);
@@ -203,14 +210,13 @@ test('legacy Expo fallback uses the call channel/actions and deduplicates', asyn
   assert.equal(fixture.requests.length, 1);
   const request = fixture.requests[0];
   assert.equal(request.identifier, 'nudgr_nudge1');
-  assert.equal(request.trigger.channelId, 'nudgr_calls_v3');
+  assert.equal(request.trigger.channelId, 'nudgr_calls_v5');
   assert.equal(request.content.sound, 'ringtone.mp3');
   assert.equal(request.content.categoryIdentifier, 'nudgr_incoming');
-  const callChannel = fixture.channels.find(channel => channel.id === 'nudgr_calls_v3');
-  assert.equal(callChannel.settings.importance, 5);
-  assert.equal(callChannel.settings.lockscreenVisibility, 1);
-  assert.deepEqual(Array.from(callChannel.settings.vibrationPattern), [0, 800, 200, 800]);
+  const callChannel = fixture.channels.find(channel => channel.id === 'nudgr_calls_v5');
+  assert.equal(callChannel, undefined, 'JS must never create nudgr_calls_v5 on Android so native USAGE_NOTIFICATION_RINGTONE stays intact');
   assert.deepEqual(Array.from(fixture.categories[0].actions, action => action.identifier), ['ANSWER', 'DECLINE']);
+  assert.equal(fixture.categories[0].actions[1].options.opensAppToForeground, false);
   assert.equal(fixture.permissionRequests(), 0);
   await fixture.exports.dismissIncomingNudgeNotification('nudge1');
   assert.deepEqual(fixture.dismissed, ['nudgr_nudge1']);
@@ -437,6 +443,74 @@ test('Android ringtone can start and preload without the missing Expo filesystem
   assert.equal(loads, 2);
   assert.equal(stops, 1);
   assert.equal(unloads, 2);
+});
+
+test('Android foreground ringtone prefers native system ringtone and stops cleanly on cancel or fallback', async () => {
+  const source = babel.transformSync(fs.readFileSync(path.join(root, 'src/notifications/ringtone.js'), 'utf8'), {
+    configFile: false, babelrc: false, plugins: ['@babel/plugin-transform-modules-commonjs'],
+  }).code;
+
+  function makeRingtoneSandbox({ startImpl }) {
+    const exports = {};
+    let audioLoads = 0, nativeStops = 0;
+    vm.runInNewContext(source, { exports, console: quiet, __DEV__: false, require(name) {
+      if (name === 'react-native') {
+        return {
+          Platform: { OS: 'android' },
+          NativeModules: {
+            NudgrNativeModule: {
+              startSystemRingtone: startImpl,
+              stopSystemRingtone: async () => { nativeStops++; return true; },
+            },
+          },
+        };
+      }
+      if (name === '../voice/audio') {
+        return {
+          Audio: {
+            setAudioModeAsync: async () => {},
+            Sound: {
+              async createAsync() {
+                audioLoads++;
+                return { sound: { playAsync: async () => {}, stopAsync: async () => {}, unloadAsync: async () => {} } };
+              },
+            },
+          },
+        };
+      }
+      return 123;
+    } });
+    return { exports, counts: () => ({ audioLoads, nativeStops }) };
+  }
+
+  // 1. Native system ringtone succeeds without loading Expo audio fallback
+  const nativeOk = makeRingtoneSandbox({ startImpl: async () => true });
+  assert.equal(await nativeOk.exports.startRingtone(), true);
+  assert.equal(nativeOk.exports.isRingtonePlaying(), true);
+  assert.equal(nativeOk.counts().audioLoads, 0);
+  await nativeOk.exports.stopRingtone();
+  assert.equal(nativeOk.exports.isRingtonePlaying(), false);
+  assert.equal(nativeOk.counts().nativeStops, 1);
+
+  // 2. Native returns false -> falls back cleanly to bundled ringtone.mp3 via expo-audio
+  const fallback = makeRingtoneSandbox({ startImpl: async () => false });
+  assert.equal(await fallback.exports.startRingtone(), true);
+  assert.equal(fallback.exports.isRingtonePlaying(), true);
+  assert.equal(fallback.counts().audioLoads, 1);
+  await fallback.exports.stopRingtone();
+  assert.equal(fallback.exports.isRingtonePlaying(), false);
+
+  // 3. Cancelled while native start is in flight -> stops stale native ringtone immediately
+  let resolveStart;
+  const cancelled = makeRingtoneSandbox({
+    startImpl: () => new Promise((resolve) => { resolveStart = resolve; }),
+  });
+  const pending = cancelled.exports.startRingtone();
+  await cancelled.exports.stopRingtone();
+  resolveStart(true);
+  assert.equal(await pending, false);
+  assert.equal(cancelled.exports.isRingtonePlaying(), false);
+  assert.equal(cancelled.counts().nativeStops, 2);
 });
 
 test('all app JavaScript parses, including JSX and background registration', () => {

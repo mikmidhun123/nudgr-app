@@ -253,32 +253,13 @@ test('deleteNudge handler deletes R2 voice note and recursively deletes Firestor
   assert.equal(repeatRes.payload.alreadyDeleted, true);
 });
 
-test('updateNudgeOnTrigger keeps repeating nudges active and marks one-shot nudges triggered', async () => {
-  const rows = new Map([
-    ['once1', { senderUid: 'alice', recipientUid: 'bob', status: 'active', enabled: true, repeatMode: 'once' }],
-    ['daily1', { senderUid: 'alice', recipientUid: 'bob', status: 'active', enabled: true, repeatMode: 'once_per_day' }],
-  ]);
-
-  const firestore = {
-    collection: () => ({
-      doc: (id) => ({
-        id,
-        get: async () => ({ exists: rows.has(id), data: () => rows.get(id) }),
-      }),
-    }),
-    runTransaction: async (cb) =>
-      cb({
-        get: (ref) => ref.get(),
-        update: (ref, patch) => rows.set(ref.id, { ...rows.get(ref.id), ...patch }),
-      }),
-  };
-
-  const exports = {};
+test('functions/index retires redundant updateNudgeOnTrigger while createTriggerEvent updates status atomically', async () => {
+  const fnExports = {};
   vm.runInNewContext(fs.readFileSync(path.join(root, 'functions/index.js'), 'utf8'), {
-    exports,
+    exports: fnExports,
     require(name) {
       if (name === 'firebase-admin/app') return { initializeApp() {} };
-      if (name === 'firebase-admin/firestore') return { getFirestore: () => firestore, FieldValue: { serverTimestamp: () => 'ts' } };
+      if (name === 'firebase-admin/firestore') return { getFirestore: () => ({}), FieldValue: { serverTimestamp: () => 'ts' } };
       if (name === 'firebase-admin/messaging') return { getMessaging: () => ({}) };
       if (name === './delivery') return { createDelivery: () => ({ deliver() {}, retryDue() {}, expireStaleDevices() {} }) };
       return {
@@ -289,17 +270,56 @@ test('updateNudgeOnTrigger keeps repeating nudges active and marks one-shot nudg
       };
     },
   });
+  assert.equal(fnExports.updateNudgeOnTrigger, undefined, 'Redundant dual-writer must stay retired');
+  assert.equal(typeof fnExports.sendNudgeOnTrigger, 'function');
 
-  await exports.updateNudgeOnTrigger(
-    { data: () => ({ senderUid: 'alice', recipientUid: 'bob' }) },
-    { params: { nudgeId: 'once1', triggerEventId: 't1' } }
-  );
+  const rows = new Map([
+    ['once1', { senderUid: 'alice', recipientUid: 'bob', status: 'active', enabled: true, repeatMode: 'once' }],
+    ['daily1', { senderUid: 'alice', recipientUid: 'bob', status: 'active', enabled: true, repeatMode: 'once_per_day' }],
+  ]);
+  const events = new Map();
+  const geoCode = babel.transformSync(fs.readFileSync(path.join(root, 'src/location/geoUtils.js'), 'utf8'), {
+    configFile: false, babelrc: false, plugins: ['@babel/plugin-transform-modules-commonjs'],
+  }).code;
+  const geo = {};
+  vm.runInNewContext(geoCode, { exports: geo, Date, Math, Number, String, Boolean, Array, Object });
+
+  const trigCode = babel.transformSync(fs.readFileSync(path.join(root, 'src/db/triggers.js'), 'utf8'), {
+    configFile: false, babelrc: false, plugins: ['@babel/plugin-transform-modules-commonjs'],
+  }).code;
+  const triggers = {};
+  vm.runInNewContext(trigCode, {
+    exports: triggers, console: quiet, Date, Math, Number, String, Boolean, Array, Object,
+    require(name) {
+      if (name === '../location/geoUtils') return geo;
+      if (name === './nudges') return { isNudgeActive: (n) => n.enabled !== false && n.status !== 'cancelled' };
+      return {
+        getAuth: () => ({ currentUser: { uid: 'alice' } }),
+        getServerTimestamp: () => 'ts',
+        getFirestore: () => ({
+          collection: () => ({
+            doc: (id) => ({
+              id,
+              exists: () => rows.has(id),
+              data: () => rows.get(id),
+              collection: () => ({ doc: (tid) => ({ id: tid, exists: () => events.has(`${id}/${tid}`) }) }),
+            }),
+          }),
+          runTransaction: async (cb) =>
+            cb({
+              get: async (ref) => ({ exists: ref.exists, data: ref.data }),
+              set: (ref, doc) => events.set(ref.id, doc),
+              update: (ref, patch) => rows.set(ref.id, { ...rows.get(ref.id), ...patch }),
+            }),
+        }),
+      };
+    },
+  });
+
+  await triggers.createTriggerEvent('once1', { recipientUid: 'bob', triggerLatitude: 12.9, triggerLongitude: 77.5 });
   assert.equal(rows.get('once1').status, 'triggered');
 
-  await exports.updateNudgeOnTrigger(
-    { data: () => ({ senderUid: 'alice', recipientUid: 'bob' }) },
-    { params: { nudgeId: 'daily1', triggerEventId: 't2' } }
-  );
+  await triggers.createTriggerEvent('daily1', { recipientUid: 'bob', triggerLatitude: 12.9, triggerLongitude: 77.5 });
   assert.equal(rows.get('daily1').status, 'active');
 });
 

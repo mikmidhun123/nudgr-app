@@ -7,9 +7,9 @@
     "start": "expo start",
     "android": "expo run:android",
     "ios": "expo run:ios",
-    "lint": "eslint App.js src/db src/fcm src/firebase src/location src/notifications/incomingState.js src/notifications/nativeNotificationBridge.js src/notifications/ringtone.js src/voice src/diagnostics src/ui/ErrorBoundary.js src/ui/IncomingNudge.js src/ui/DeliveryHistory.js src/ui/PermissionNotice.js src/ui/NudgeDetailScreen.js src/ui/NudgeListScreen.js src/ui/CreateNudgeScreen.js src/ui/MyConnectionScreen.js src/ui/LocationPickerModal.js src/ui/SwipeableNudgeCard.js src/ui/RadarPulse.js src/ui/WaveformBars.js src/ui/AmbientBackground.js tools/*.cjs functions/index.js functions/delivery.js functions/connections.js functions/nudges.js functions/r2.js functions/scripts/migrate-private-profiles.cjs",
+    "lint": "eslint App.js src/db src/fcm src/firebase src/location src/notifications/incomingState.js src/notifications/nativeNotificationBridge.js src/notifications/ringtone.js src/voice src/diagnostics src/ui/ErrorBoundary.js src/ui/IncomingNudge.js src/ui/DeliveryHistory.js src/ui/PermissionNotice.js src/ui/NudgeDetailScreen.js src/ui/NudgeListScreen.js src/ui/CreateNudgeScreen.js src/ui/MyConnectionScreen.js src/ui/LocationPickerModal.js src/ui/SwipeableNudgeCard.js src/ui/RadarPulse.js src/ui/WaveformBars.js src/ui/AmbientBackground.js src/ui/ProfileScreen.js tools/*.cjs functions/index.js functions/delivery.js functions/connections.js functions/nudges.js functions/r2.js functions/scripts/migrate-private-profiles.cjs functions/scripts/verify-deployment-readiness.cjs",
     "typecheck": "tsc --project tsconfig.hardening.json",
-    "test": "node --test tests/fcm-regression.test.cjs tests/workflow-audit.test.cjs tests/runtime-hardening.test.cjs tests/async-runtime.test.cjs tests/repeat-schedule.test.cjs tests/nudge-deletion.test.cjs",
+    "test": "node --test tests/fcm-regression.test.cjs tests/workflow-audit.test.cjs tests/runtime-hardening.test.cjs tests/async-runtime.test.cjs tests/repeat-schedule.test.cjs tests/nudge-deletion.test.cjs tests/trigger-policy-golden.test.cjs",
     "test:integration": "node --test tests/firestore-audit.test.cjs tests/delivery-hardening.test.cjs tests/connections-hardening.test.cjs",
     "check": "npm run lint && npm run typecheck && npm test"
   },

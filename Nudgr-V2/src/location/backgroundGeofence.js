@@ -14,10 +14,10 @@ import {
   isNudgeActive,
 } from '../db/nudges';
 import {
-  calculateDistanceMeters,
   scheduleAllows,
   canTriggerByRepeatPolicy,
   hasExitedRadiusWithHysteresis,
+  isWithinRadiusWithTolerance,
 } from './geoUtils';
 import { createTriggerEvent } from '../db/triggers';
 import { showSenderNudgeTriggeredNotification } from '../notifications/localNotifications';
@@ -35,6 +35,10 @@ function getServerTimestampFn() {
   return firestore.FieldValue.serverTimestamp();
 }
 
+function hasNativeSenderEngine() {
+  return typeof NativeModules?.NudgrNativeModule?.syncSenderGeofences === 'function';
+}
+
 export const GEOFENCE_TASK = 'NUDGR_GEOFENCE_ENTER';
 export const GEOFENCE_NUDGES_STORAGE_KEY = NativeModules?.NudgrNativeModule?.qaBuild
   ? '@nudgr_registered_geofence_nudges_qa'
@@ -42,6 +46,9 @@ export const GEOFENCE_NUDGES_STORAGE_KEY = NativeModules?.NudgrNativeModule?.qaB
 export const INSIDE_REGIONS_STORAGE_KEY = NativeModules?.NudgrNativeModule?.qaBuild
   ? '@nudgr_inside_regions_qa'
   : '@nudgr_inside_regions';
+const LEGACY_MIGRATED_KEY = NativeModules?.NudgrNativeModule?.qaBuild
+  ? '@nudgr_native_geofence_migrated_v1_qa'
+  : '@nudgr_native_geofence_migrated_v1';
 
 let geofenceOperations = Promise.resolve();
 let registeredOwnerUid = null;
@@ -52,8 +59,39 @@ const serializeGeofences = (operation) => {
 };
 
 /**
- * Reads the owner-scoped map of which geofences the sender is currently inside.
+ * One-time idempotent migration that unregisters any legacy expo-location geofences
+ * and transfers @nudgr_inside_regions hysteresis state into native NudgrGeofenceStore.
  */
+async function cleanupLegacyExpoGeofencingOnce(uid) {
+  if (!hasNativeSenderEngine()) return;
+  try {
+    const done = await AsyncStorage.getItem(LEGACY_MIGRATED_KEY);
+    if (done === '1') return;
+
+    try {
+      const rawInside = await AsyncStorage.getItem(INSIDE_REGIONS_STORAGE_KEY);
+      if (rawInside && uid && typeof NativeModules?.NudgrNativeModule?.mergeLegacyInsideRegions === 'function') {
+        const parsed = JSON.parse(rawInside);
+        if (parsed?.uid === uid && parsed?.regions) {
+          await NativeModules.NudgrNativeModule.mergeLegacyInsideRegions(uid, JSON.stringify(parsed.regions));
+        }
+      }
+    } catch (_) {}
+
+    await stopExpoGeofencesNow();
+    try {
+      if (typeof TaskManager.unregisterTaskAsync === 'function') {
+        const isReg = await TaskManager.isTaskRegisteredAsync(GEOFENCE_TASK);
+        if (isReg) await TaskManager.unregisterTaskAsync(GEOFENCE_TASK);
+      }
+    } catch (_) {}
+
+    await AsyncStorage.removeItem(GEOFENCE_NUDGES_STORAGE_KEY);
+    await AsyncStorage.removeItem(INSIDE_REGIONS_STORAGE_KEY);
+    await AsyncStorage.setItem(LEGACY_MIGRATED_KEY, '1');
+  } catch (_) {}
+}
+
 export async function getInsideRegions(uid) {
   if (!uid) return {};
   try {
@@ -67,9 +105,6 @@ export async function getInsideRegions(uid) {
   return {};
 }
 
-/**
- * Persists the owner-scoped inside-regions map.
- */
 export async function saveInsideRegions(uid, regions) {
   if (!uid) return;
   try {
@@ -77,9 +112,6 @@ export async function saveInsideRegions(uid, regions) {
   } catch (_) {}
 }
 
-/**
- * Updates inside state for a single nudgeId.
- */
 export async function setRegionInsideState(uid, nudgeId, inside) {
   if (!uid || !nudgeId) return;
   const current = await getInsideRegions(uid);
@@ -91,11 +123,13 @@ export async function setRegionInsideState(uid, nudgeId, inside) {
   await saveInsideRegions(uid, current);
 }
 
-/**
- * Removes a deleted Nudgr from local geofence & inside-region caches.
- */
 export async function removeDeletedNudgeFromGeofenceCache(nudgeId) {
   if (!nudgeId) return;
+  if (typeof NativeModules?.NudgrNativeModule?.removeDeletedNudge === 'function') {
+    try {
+      await NativeModules.NudgrNativeModule.removeDeletedNudge(nudgeId);
+    } catch (_) {}
+  }
   try {
     const cachedRaw = await AsyncStorage.getItem(GEOFENCE_NUDGES_STORAGE_KEY);
     if (cachedRaw) {
@@ -118,14 +152,10 @@ export async function removeDeletedNudgeFromGeofenceCache(nudgeId) {
   } catch (_) {}
 }
 
-/**
- * Ensures Firebase is initialized in background context.
- */
 async function ensureFirebaseInitialized() {
   if (!firebase.apps.length) {
     try {
       firebase.initializeApp();
-      console.log('[GEOSVC] Firebase initialized in background context');
     } catch (e) {
       console.error('[GEOSVC][ERROR] Firebase init failed:', e.message);
       throw e;
@@ -133,14 +163,13 @@ async function ensureFirebaseInitialized() {
   }
 }
 
-/**
- * Resolves the sender UID in background context.
- * Requires the authenticated account; a cached UID never proves ownership.
- */
 async function resolveSenderUid() {
   try {
     await ensureFirebaseInitialized();
     const auth = getAuth();
+    if (!auth.currentUser?.uid && typeof auth.authStateReady === 'function') {
+      await auth.authStateReady();
+    }
     const user = auth.currentUser;
     if (user?.uid) {
       return user.uid;
@@ -148,63 +177,64 @@ async function resolveSenderUid() {
   } catch (e) {
     console.warn('[GEOSVC] Auth resolution failed:', e.message);
   }
-
   return null;
 }
 
 /**
- * Evaluates the current device's SENT Nudgrs against current GPS coords.
- * This runs inside the background geofence task when an enter event fires,
- * or from the foreground position watcher, or initial startup check.
+ * Evaluates the current device's SENT Nudgrs against GPS coords.
+ * On Android builds, NudgrNativeModule.evaluateSenderLocation handles evaluation natively;
+ * this function provides in-memory evaluation for non-Android / unit tests without 5s Firestore read amplification.
  */
-export async function evaluateSenderNudges(coords, triggeredRegionId = null) {
+export async function evaluateSenderNudges(coords, triggeredRegionId = null, providedNudges = null) {
   if (!coords || typeof coords.latitude !== 'number' || typeof coords.longitude !== 'number') {
-    console.log('[BG_GEOFENCE_DEBUG][ERROR] evaluateSenderNudges called with invalid coordinates:', coords);
+    return;
+  }
+
+  if (typeof NativeModules?.NudgrNativeModule?.evaluateSenderLocation === 'function') {
+    await NativeModules.NudgrNativeModule.evaluateSenderLocation(
+      coords.latitude,
+      coords.longitude,
+      typeof coords.accuracy === 'number' ? coords.accuracy : 50
+    );
     return;
   }
 
   const uid = await resolveSenderUid();
   if (!uid) {
-    console.warn(`[NUDGR_TRIGGER] Skipping geofence evaluation: sender UID unavailable; region=${triggeredRegionId || 'none'}`);
+    await recordRuntimeStatus('SENDER_AUTH_UNAVAILABLE', 'Skipped geofence evaluation: sender UID unavailable', {
+      side: 'sender',
+      outcome: 'SKIPPED',
+      reasonCode: 'AUTH_NULL',
+      regionId: triggeredRegionId || 'none',
+    });
     return;
   }
 
-  console.log(
-    `[NUDGR_GEOFENCE_EVENT] task=${GEOFENCE_TASK} event=EVALUATE senderUid=${uid} ` +
-    `latitude=${coords.latitude} longitude=${coords.longitude} ` +
-    `accuracy=${coords.accuracy ?? 'unknown'} region=${triggeredRegionId || 'none'}`
-  );
   await recordRuntimeStatus('GEOFENCE_EVALUATE', 'Evaluating sender-owned Nudgrs', {
+    side: 'sender',
     regionId: triggeredRegionId,
     senderUid: uid,
   });
 
-  let allNudges = [];
+  let allNudges = Array.isArray(providedNudges) ? providedNudges : [];
 
-  // 1. Try reading locally cached registered nudges from AsyncStorage first
-  try {
-    const cached = await AsyncStorage.getItem(GEOFENCE_NUDGES_STORAGE_KEY);
-    if (cached) {
-      allNudges = JSON.parse(cached);
-      console.log(`[BG_GEOFENCE_DEBUG] Read ${allNudges.length} registered nudges from local AsyncStorage cache`);
-    }
-  } catch (cacheErr) {
-    console.warn('[BG_GEOFENCE_DEBUG] AsyncStorage read failed:', cacheErr.message);
+  if (allNudges.length === 0) {
+    try {
+      const cached = await AsyncStorage.getItem(GEOFENCE_NUDGES_STORAGE_KEY);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed)) allNudges = parsed;
+      }
+    } catch (_) {}
   }
 
-  // 2. If online, supplement the cache with fresh SENT Nudgr data.
-  try {
-    const db = getFirestoreInstance();
-    const sentSnap = await db.collection('nudges').where('senderUid', '==', uid).get();
-    const docsMap = new Map();
-    allNudges.forEach((n) => {
-      if (n?.id && n.senderUid === uid) docsMap.set(n.id, n);
-    });
-    sentSnap.docs.forEach((doc) => docsMap.set(doc.id, { id: doc.id, ...doc.data() }));
-    allNudges = Array.from(docsMap.values());
-    console.log(`[BG_GEOFENCE_DEBUG] Firestore sent-nudge query merged, candidates=${allNudges.length}`);
-  } catch (fsErr) {
-    console.log(`[BG_GEOFENCE_DEBUG] Firestore sent-nudge query failed (${fsErr.code || fsErr.message}); cached candidates=${allNudges.length}`);
+  // Only query Firestore on cold fallback when neither live subscription nor local cache has nudges
+  if (allNudges.length === 0) {
+    try {
+      const db = getFirestoreInstance();
+      const sentSnap = await db.collection('nudges').where('senderUid', '==', uid).get();
+      allNudges = sentSnap.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+    } catch (_) {}
   }
 
   const insideMap = await getInsideRegions(uid);
@@ -220,77 +250,39 @@ export async function evaluateSenderNudges(coords, triggeredRegionId = null) {
     return nudge.status !== NUDGE_STATUS.CANCELLED;
   });
 
-  console.log(`[BG_GEOFENCE_DEBUG] Found ${activeNudges.length} active/scheduled nudges for evaluation out of ${allNudges.length} total`);
-
   for (const nudge of activeNudges) {
-    // Always update exit hysteresis even if paused or outside schedule
     if (insideMap[nudge.id] && hasExitedRadiusWithHysteresis(nudge, coords)) {
       delete insideMap[nudge.id];
       insideMapDirty = true;
-      console.log(`[BG_GEOFENCE_DEBUG] Nudgr ${nudge.id} exited radius with hysteresis; re-armed for next visit`);
     }
 
-    if (!isNudgeActive(nudge, now)) {
-      console.log(`[BG_GEOFENCE_DEBUG] Nudge ${nudge.id} is disabled/paused, skipping`);
-      continue;
-    }
+    if (!isNudgeActive(nudge, now)) continue;
 
     if (nudge.status === NUDGE_STATUS.SCHEDULED && scheduleAllows(nudge, now)) {
       try {
         await updateNudge(nudge.id, { status: NUDGE_STATUS.ACTIVE });
         nudge.status = NUDGE_STATUS.ACTIVE;
-        console.log(`[BG_GEOFENCE_DEBUG] Nudge ${nudge.id} transitioned from SCHEDULED to ACTIVE`);
-      } catch (e) {
-        console.warn('[BG_GEOFENCE_DEBUG] Error updating scheduled nudge:', e.message);
-      }
+      } catch (_) {}
     }
 
     const repeatMode = nudge.repeatMode || NUDGE_REPEAT_MODE.ONCE;
-    if (repeatMode === NUDGE_REPEAT_MODE.ONCE && nudge.status !== NUDGE_STATUS.ACTIVE) continue;
-
-    if (!scheduleAllows(nudge, now)) {
-      console.log(`[BG_GEOFENCE_DEBUG] Nudgr ${nudge.id} outside active schedule window/weekday, skipping`);
+    if (repeatMode === NUDGE_REPEAT_MODE.ONCE && nudge.status !== NUDGE_STATUS.ACTIVE && nudge.status !== NUDGE_STATUS.SCHEDULED) {
       continue;
     }
 
-    const distance = calculateDistanceMeters(
-      coords.latitude,
-      coords.longitude,
-      nudge.triggerLatitude,
-      nudge.triggerLongitude
-    );
-    const configuredRadiusMeters = nudge.radiusKm * 1000;
-    const isMatchingRegion =
-      triggeredRegionId && (triggeredRegionId === `nudgr-${nudge.id}` || triggeredRegionId === nudge.id);
-    const tolerance = isMatchingRegion ? Math.max(coords.accuracy || 0, 150) : Math.max(coords.accuracy || 0, 50);
-    const inside = distance <= configuredRadiusMeters + tolerance;
+    if (!scheduleAllows(nudge, now)) continue;
 
-    console.log(
-      `[NUDGR_TRIGGER]\n` +
-      `nudge ID=${nudge.id}\n` +
-      `sender UID=${nudge.senderUid}\n` +
-      `recipient UID=${nudge.recipientUid}\n` +
-      `current user UID=${uid || 'unresolved'}\n` +
-      `latitude=${coords.latitude}\n` +
-      `longitude=${coords.longitude}\n` +
-      `radius=${configuredRadiusMeters}m (${nudge.radiusKm}km)\n` +
-      `geofence identifier=nudgr-${nudge.id}\n` +
-      `task name=${GEOFENCE_TASK}\n` +
-      `distance=${Math.round(distance)}m\n` +
-      `tolerance=${tolerance}m\n` +
-      `result=${inside ? 'INSIDE' : 'OUTSIDE'}`
+    const isMatchingRegion = Boolean(
+      triggeredRegionId && (triggeredRegionId === `nudgr-${nudge.id}` || triggeredRegionId === nudge.id)
     );
-
+    const inside = isWithinRadiusWithTolerance(nudge, coords, isMatchingRegion);
     if (!inside) continue;
 
     const wasInside = Boolean(insideMap[nudge.id]);
-    if (!canTriggerByRepeatPolicy(nudge, now, wasInside)) {
-      console.log(`[BG_GEOFENCE_DEBUG] Nudgr ${nudge.id} repeat/cooldown/inside guard active (mode=${repeatMode}, wasInside=${wasInside}), skipping trigger`);
-      continue;
-    }
+    if (!canTriggerByRepeatPolicy(nudge, now, wasInside)) continue;
 
-    console.log(`[NUDGR_TRIGGER] ENTER matched sender nudgeId=${nudge.id}; creating trigger event`);
     await recordRuntimeStatus('TRIGGER_START', 'ENTER matched sender Nudgr', {
+      side: 'sender',
       nudgeId: nudge.id,
       recipientUid: nudge.recipientUid,
     });
@@ -302,8 +294,8 @@ export async function evaluateSenderNudges(coords, triggeredRegionId = null) {
         triggerLongitude: coords.longitude,
         triggeredAt: getServerTimestampFn(),
       });
-      console.log(`[NUDGR_TRIGGER] nudgeId=${nudge.id} result=${result.created ? 'CREATED' : 'SKIPPED'} cooldown=${!!result.cooldown}`);
       await recordRuntimeStatus('TRIGGER_WRITE', result.created ? 'Trigger event created' : 'Trigger event skipped', {
+        side: 'sender',
         nudgeId: nudge.id,
         cooldown: !!result.cooldown,
         triggerEventId: result.id,
@@ -335,8 +327,11 @@ export async function evaluateSenderNudges(coords, triggeredRegionId = null) {
           coords,
         });
       }
-      console.error(`[NUDGR_TRIGGER] nudgeId=${nudge.id} result=FAILED error=${err.message}`);
-      await recordRuntimeStatus('TRIGGER_WRITE_FAILED', err.message, { nudgeId: nudge.id });
+      await recordRuntimeStatus('TRIGGER_WRITE_FAILED', err.message, {
+        side: 'sender',
+        outcome: 'FAILED',
+        nudgeId: nudge.id,
+      });
     }
   }
 
@@ -345,192 +340,105 @@ export async function evaluateSenderNudges(coords, triggeredRegionId = null) {
   }
 }
 
-// Define the background geofence task at module scope (required by expo-task-manager)
-TaskManager.defineTask(GEOFENCE_TASK, async ({ data, error }) => {
-  if (error) {
-    console.error(`[BG_TASK_EXECUTE][ERROR] Task ${GEOFENCE_TASK} execution error:`, error.message);
-    return;
-  }
+// Retained only as non-Android fallback; on Android native NudgrGeofenceReceiver owns OS transitions.
+if (!hasNativeSenderEngine() && typeof TaskManager?.defineTask === 'function') {
+  TaskManager.defineTask(GEOFENCE_TASK, async ({ data, error }) => {
+    if (error) return;
+    const region = data?.region;
+    const regions = data?.regions || (region ? [region] : []);
+    const isEnter = data?.eventType === Location.GeofencingEventType.Enter;
+    const isExit = data?.eventType === Location.GeofencingEventType.Exit;
 
-  console.log(
-    `[BG_TASK_EXECUTE]\n` +
-    `task name=${GEOFENCE_TASK}\n` +
-    `eventType=${data?.eventType}\n` +
-    `rawEvent=${JSON.stringify(data)}`
-  );
-
-  const region = data?.region;
-  const regions = data?.regions || (region ? [region] : []);
-  const isEnter = data?.eventType === Location.GeofencingEventType.Enter;
-  const isExit = data?.eventType === Location.GeofencingEventType.Exit;
-
-  try {
-    await ensureFirebaseInitialized();
-  } catch (e) {
-    console.error('[BG_TASK_EXECUTE][ERROR] Firebase initialization failed in background task');
-  }
-
-  if (isExit) {
-    const uid = await resolveSenderUid();
-    if (uid) {
-      for (const reg of regions.filter(Boolean)) {
-        const rawId = reg.identifier?.startsWith('nudgr-') ? reg.identifier.slice(6) : reg.identifier;
-        if (rawId) {
-          await setRegionInsideState(uid, rawId, false);
-          console.log(`[BG_TASK_EXECUTE] Geofence EXIT recorded for nudgeId=${rawId}`);
-        }
-      }
-      await recordRuntimeStatus('GEOFENCE_EXIT', 'Android OS delivered EXIT event', {
-        regionIds: regions.map((r) => r?.identifier).filter(Boolean),
-      });
-    }
-    return;
-  }
-
-  const enterRegions = isEnter ? regions.filter(Boolean) : [];
-  if (enterRegions.length === 0) {
-    console.log(`[BG_TASK_EXECUTE] No enter regions found in event`);
-    return;
-  }
-
-  const identifiers = enterRegions.map((r) => r.identifier).filter(Boolean);
-  console.log(`[BG_TASK_EXECUTE] Geofence ENTER event received for regions: ${identifiers.join(', ')}`);
-  await recordRuntimeStatus('GEOFENCE_ENTER', 'Android OS delivered ENTER event', { regionIds: identifiers });
-
-  for (const reg of enterRegions) {
-    console.log(
-      `[NUDGR_GEOFENCE_EVENT]\n` +
-      `eventType=ENTER\n` +
-      `region identifier=${reg.identifier}\n` +
-      `latitude=${reg.latitude}\n` +
-      `longitude=${reg.longitude}\n` +
-      `radius=${reg.radius}m\n` +
-      `task name=${GEOFENCE_TASK}`
-    );
-
-    let coords = null;
-
-    // 1. Try to acquire high-accuracy GPS position
     try {
-      const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced, mayShowUserSettingsDialog: false });
-      if (loc?.coords) {
-        coords = loc.coords;
-        console.log(`[BG_GEOFENCE_EVENT] Got current GPS: lat=${coords.latitude}, lon=${coords.longitude}, accuracy=${coords.accuracy}`);
-      }
-    } catch (e) {
-      console.warn('[BG_GEOFENCE_EVENT] getCurrentPositionAsync failed in background:', e.message);
-      // 2. Fallback to cached last known position
-      try {
-        const lastLoc = await Location.getLastKnownPositionAsync({ maxAge: 60000, requiredAccuracy: 200 });
-        if (lastLoc?.coords) {
-          coords = lastLoc.coords;
-          console.log(`[BG_GEOFENCE_EVENT] Got last known GPS: lat=${coords.latitude}, lon=${coords.longitude}, accuracy=${coords.accuracy}`);
-        }
-      } catch (_) {}
-    }
+      await ensureFirebaseInitialized();
+    } catch (_) {}
 
-    if (coords) {
-      await evaluateSenderNudges(coords, reg.identifier);
-    } else {
-      console.error('[BG_TASK_EXECUTE][ERROR] Unable to obtain a fresh GPS fix');
+    if (isExit) {
       const uid = await resolveSenderUid();
-      if (reg.identifier?.startsWith('nudgr-')) {
-        await queueTriggerIntent({ uid, nudgeId: reg.identifier.slice(6), coords: null });
+      if (uid) {
+        for (const reg of regions.filter(Boolean)) {
+          const rawId = reg.identifier?.startsWith('nudgr-') ? reg.identifier.slice(6) : reg.identifier;
+          if (rawId) await setRegionInsideState(uid, rawId, false);
+        }
+      }
+      return;
+    }
+
+    const enterRegions = isEnter ? regions.filter(Boolean) : [];
+    for (const reg of enterRegions) {
+      let coords = null;
+      try {
+        const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced, mayShowUserSettingsDialog: false });
+        if (loc?.coords) coords = loc.coords;
+      } catch (_) {
+        try {
+          const lastLoc = await Location.getLastKnownPositionAsync({ maxAge: 600000, requiredAccuracy: 1000 });
+          if (lastLoc?.coords) coords = lastLoc.coords;
+        } catch (__) {}
+      }
+      if (coords) {
+        await evaluateSenderNudges(coords, reg.identifier);
       }
     }
-  }
-});
+  });
+}
 
-/**
- * Ensures foreground + background location permissions are granted.
- */
 export async function ensureLocationPermissions(request = true) {
   try {
-    console.log('[GEOSVC] Checking location permissions...');
     const fg = await Location.getForegroundPermissionsAsync();
-    console.log('[GEOSVC] Foreground location permission:', fg.status);
     if (fg.status !== 'granted') {
       if (!request) return false;
-      console.log('[GEOSVC] Requesting foreground location permission...');
       const req = await Location.requestForegroundPermissionsAsync();
-      console.log('[GEOSVC] Foreground permission request result:', req.status);
-      if (req.status !== 'granted') {
-        console.error('[GEOSVC][ERROR] Foreground location permission denied');
-        return false;
-      }
+      if (req.status !== 'granted') return false;
     }
     const bg = await Location.getBackgroundPermissionsAsync();
-    console.log('[GEOSVC] Background location permission:', bg.status);
-    if (bg.status === 'granted') {
-      console.log('[GEOSVC] All location permissions granted');
-      return true;
-    }
-
+    if (bg.status === 'granted') return true;
     if (!request) return false;
-    console.log('[GEOSVC] Requesting background location permission...');
     const req = await Location.requestBackgroundPermissionsAsync();
-    console.log('[GEOSVC] Background permission request result:', req.status);
-    if (req.status !== 'granted') {
-      console.error('[GEOSVC][ERROR] Background location permission denied');
-    }
     return req.status === 'granted';
-  } catch (e) {
-    console.error('[GEOSVC][ERROR] ensureLocationPermissions error:', e.message);
+  } catch (_) {
     return false;
   }
 }
 
-/**
- * Registers OS-level geofences for the given Nudgrs.
- * @param {Array} nudges - Array of Nudgr objects with triggerLatitude, triggerLongitude, radiusKm, id
- */
-async function registerGeofencesNow(nudges, isCurrent, requestPermissions) {
+async function registerGeofencesNow(nudges, isCurrent, requestPermissions, forceReRegister = false) {
   if (!nudges || nudges.length === 0) {
-    console.log('[BG_GEOFENCE_DEBUG] registerGeofences called with 0 nudges');
     return { success: 0, failed: 0 };
   }
 
   const currentUid = await resolveSenderUid();
   if (!currentUid) {
-    console.warn('[BG_GEOFENCE_DEBUG] Refusing registration because sender identity is unavailable');
     return { success: 0, failed: nudges.length, reason: 'sender-uid-unavailable' };
   }
   const senderNudges = nudges.filter((n) => n?.id && n.senderUid === currentUid);
-  const rejectedRecipientNudges = nudges.length - senderNudges.length;
-  if (rejectedRecipientNudges) {
-    console.warn(`[BG_GEOFENCE_DEBUG] Rejected ${rejectedRecipientNudges} non-sender geofence candidates`);
+  if (senderNudges.length === 0) {
+    return { success: 0, failed: 0, reason: 'no-sender-nudges' };
   }
-  const isTaskDefined = TaskManager.isTaskDefined(GEOFENCE_TASK);
-  let isTaskRegistered = false;
-  try {
-    isTaskRegistered = await TaskManager.isTaskRegisteredAsync(GEOFENCE_TASK);
-  } catch (_) {}
-
-  console.log(
-    `[BG_TASK_REGISTER]\n` +
-    `task name=${GEOFENCE_TASK}\n` +
-    `isTaskDefined=${isTaskDefined}\n` +
-    `isTaskRegistered=${isTaskRegistered}\n` +
-    `current user UID=${currentUid || 'unknown'}\n` +
-    `candidate nudges count=${nudges.length}\n` +
-    `sender-owned candidates=${senderNudges.length}`
-  );
 
   if (!isCurrent()) return { success: 0, reason: 'session-ended' };
   const hasPerm = await ensureLocationPermissions(requestPermissions);
   if (!isCurrent() || getAuth().currentUser?.uid !== currentUid) return { success: 0, reason: 'session-ended' };
+
+  if (hasNativeSenderEngine()) {
+    await cleanupLegacyExpoGeofencingOnce(currentUid);
+    // Sync snapshot even if permission is missing so native diagnostics & re-arm store know candidate count
+    const rawRes = await NativeModules.NudgrNativeModule.syncSenderGeofences(
+      currentUid,
+      JSON.stringify(senderNudges),
+      Boolean(forceReRegister)
+    );
+    const parsed = rawRes ? JSON.parse(rawRes) : { success: 0, failed: senderNudges.length };
+    registeredOwnerUid = parsed.success > 0 ? currentUid : registeredOwnerUid;
+    return parsed;
+  }
+
   if (!hasPerm) {
-    console.warn('[BG_GEOFENCE_DEBUG] Cannot register geofences: Background location permission not granted');
     return { success: 0, failed: senderNudges.length, reason: 'permission-denied' };
   }
 
-  // Persist nudges to AsyncStorage so headless task has instant offline access
   try {
     await AsyncStorage.setItem(GEOFENCE_NUDGES_STORAGE_KEY, JSON.stringify(senderNudges));
-    console.log(`[BG_GEOFENCE_DEBUG] Persisted ${senderNudges.length} sender nudges to AsyncStorage (${GEOFENCE_NUDGES_STORAGE_KEY})`);
-  } catch (err) {
-    console.warn('[BG_GEOFENCE_DEBUG] Failed to persist nudges to AsyncStorage:', err.message);
-  }
+  } catch (_) {}
 
   const regions = senderNudges
     .filter(
@@ -544,83 +452,27 @@ async function registerGeofencesNow(nudges, isCurrent, requestPermissions) {
       identifier: `nudgr-${n.id}`,
       latitude: n.triggerLatitude,
       longitude: n.triggerLongitude,
-      radius: n.radiusKm * 1000, // meters
+      radius: n.radiusKm * 1000,
       notifyOnEnter: true,
       notifyOnExit: true,
     }));
 
   if (regions.length === 0) {
-    console.warn('[BG_GEOFENCE_DEBUG] No valid regions found to register');
     return { success: 0, failed: senderNudges.length, reason: 'no-valid-regions' };
   }
 
   try {
-    await stopGeofencesNow();
+    await stopExpoGeofencesNow();
     if (!isCurrent() || getAuth().currentUser?.uid !== currentUid) return { success: 0, reason: 'session-ended' };
-
     await Location.startGeofencingAsync(GEOFENCE_TASK, regions);
     registeredOwnerUid = currentUid;
-    if (!isCurrent() || getAuth().currentUser?.uid !== currentUid) {
-      await stopGeofencesNow();
-      await clearPersistedSenderGeofencesNow();
-      registeredOwnerUid = null;
-      return { success: 0, reason: 'session-ended' };
-    }
-
-    const verifiedAfter = await TaskManager.isTaskRegisteredAsync(GEOFENCE_TASK);
-    console.log(`[BG_TASK_REGISTER] Task ${GEOFENCE_TASK} verified with TaskManager after startGeofencing: ${verifiedAfter}`);
-
-    for (const n of senderNudges) {
-      console.log(
-        `[NUDGR_GEOFENCE_REGISTER]\n` +
-        `nudge ID=${n.id}\n` +
-        `sender UID=${n.senderUid}\n` +
-        `recipient UID=${n.recipientUid}\n` +
-        `current user UID=${currentUid || 'unknown'}\n` +
-        `latitude=${n.triggerLatitude}\n` +
-        `longitude=${n.triggerLongitude}\n` +
-        `radius=${n.radiusKm * 1000}m (${n.radiusKm}km)\n` +
-        `geofence identifier=nudgr-${n.id}\n` +
-        `task name=${GEOFENCE_TASK}\n` +
-        `registration status=SUCCESS`
-      );
-    }
-
-    const verified = await getRegisteredGeofences();
-    console.log(`[BG_GEOFENCE_DEBUG] Verified with Android OS: started=${verified.isStarted}, registered=${verified.isRegistered}, count=${verified.regions.length}`);
-    await recordRuntimeStatus('GEOFENCE_REGISTERED', 'Sender-only regions registered with Android OS', {
-      count: regions.length,
-      regionIds: regions.map((region) => region.identifier),
-    });
-
     return { success: regions.length, failed: 0 };
   } catch (e) {
-    console.error('[BG_GEOFENCE_DEBUG] Failed to startGeofencingAsync:', e.message);
-    await recordRuntimeStatus('GEOFENCE_REGISTRATION_FAILED', e.message, { count: regions.length });
-    for (const n of senderNudges) {
-      console.error(
-        `[NUDGR_GEOFENCE_REGISTER]\n` +
-        `nudge ID=${n.id}\n` +
-        `sender UID=${n.senderUid}\n` +
-        `recipient UID=${n.recipientUid}\n` +
-        `current user UID=${currentUid || 'unknown'}\n` +
-        `latitude=${n.triggerLatitude}\n` +
-        `longitude=${n.triggerLongitude}\n` +
-        `radius=${n.radiusKm * 1000}m (${n.radiusKm}km)\n` +
-        `geofence identifier=nudgr-${n.id}\n` +
-        `task name=${GEOFENCE_TASK}\n` +
-        `registration status=FAILED\n` +
-        `error=${e.message}`
-      );
-    }
     return { success: 0, failed: regions.length, reason: e.message };
   }
 }
 
-/**
- * Stops all active geofences.
- */
-async function stopGeofencesNow() {
+async function stopExpoGeofencesNow() {
   try {
     const isRegistered = await TaskManager.isTaskRegisteredAsync(GEOFENCE_TASK);
     if (isRegistered) {
@@ -629,39 +481,48 @@ async function stopGeofencesNow() {
         await Location.stopGeofencingAsync(GEOFENCE_TASK);
       }
     }
-  } catch (e) {
-    if (__DEV__) console.warn('[stopGeofences]', e.message);
-  }
+  } catch (_) {}
 }
 
-/** Removes cached regions when this user no longer owns active sender Nudgrs. */
 async function clearPersistedSenderGeofencesNow() {
   try {
     await AsyncStorage.removeItem(GEOFENCE_NUDGES_STORAGE_KEY);
     await AsyncStorage.removeItem(INSIDE_REGIONS_STORAGE_KEY);
-    await recordRuntimeStatus('GEOFENCE_CACHE_CLEARED', 'No sender geofences remain on this device');
-  } catch (error) {
-    console.warn('[BG_GEOFENCE_DEBUG] Could not clear sender geofence cache:', error?.message || error);
-  }
+  } catch (_) {}
 }
 
-/**
- * Checks if geofences are currently active.
- */
 export async function areGeofencesActive() {
+  if (typeof NativeModules?.NudgrNativeModule?.getGeofenceDiagnostics === 'function') {
+    try {
+      const diag = JSON.parse(await NativeModules.NudgrNativeModule.getGeofenceDiagnostics());
+      return Boolean(diag?.geofencesStarted);
+    } catch (_) {
+      return false;
+    }
+  }
   try {
     const isRegistered = await TaskManager.isTaskRegisteredAsync(GEOFENCE_TASK);
     if (!isRegistered) return false;
     return await Location.hasStartedGeofencingAsync(GEOFENCE_TASK);
-  } catch (e) {
+  } catch (_) {
     return false;
   }
 }
 
-/**
- * Gets the currently registered geofence configuration from Android OS (for verification).
- */
 export async function getRegisteredGeofences() {
+  if (typeof NativeModules?.NudgrNativeModule?.getGeofenceDiagnostics === 'function') {
+    try {
+      const diag = JSON.parse(await NativeModules.NudgrNativeModule.getGeofenceDiagnostics());
+      return {
+        isRegistered: Boolean(diag?.taskRegistered),
+        isStarted: Boolean(diag?.geofencesStarted),
+        regions: new Array(diag?.activeRegionsCount || 0).fill(null),
+        nativeDiagnostics: diag,
+      };
+    } catch (e) {
+      return { isRegistered: false, isStarted: false, regions: [], error: e.message };
+    }
+  }
   try {
     const isRegistered = await TaskManager.isTaskRegisteredAsync(GEOFENCE_TASK);
     let isStarted = false;
@@ -676,24 +537,33 @@ export async function getRegisteredGeofences() {
       regions = geofenceTask?.options?.regions || [];
     } catch (_) {}
 
-    return {
-      isRegistered,
-      isStarted,
-      regions,
-    };
+    return { isRegistered, isStarted, regions };
   } catch (e) {
     return { isRegistered: false, isStarted: false, regions: [], error: e.message };
   }
 }
 
-export const registerGeofencesForNudges = (nudges, isCurrent = () => true, requestPermissions = true) =>
-  serializeGeofences(() => (isCurrent() ? registerGeofencesNow(nudges, isCurrent, requestPermissions) : { success: 0, reason: 'session-ended' }));
-export const stopGeofences = () => serializeGeofences(stopGeofencesNow);
-export const clearPersistedSenderGeofences = () => serializeGeofences(clearPersistedSenderGeofencesNow);
-export const stopSenderGeofences = (uid) =>
+export const registerGeofencesForNudges = (nudges, isCurrent = () => true, requestPermissions = true, forceReRegister = false) =>
+  serializeGeofences(() =>
+    isCurrent()
+      ? registerGeofencesNow(nudges, isCurrent, requestPermissions, forceReRegister)
+      : { success: 0, reason: 'session-ended' }
+  );
+export const stopGeofences = () =>
   serializeGeofences(async () => {
-    if (registeredOwnerUid && registeredOwnerUid !== uid && getAuth().currentUser?.uid !== uid) return;
-    await stopGeofencesNow();
+    if (typeof NativeModules?.NudgrNativeModule?.stopSenderGeofences === 'function') {
+      await NativeModules.NudgrNativeModule.stopSenderGeofences(null, 'stop_all');
+    }
+    await stopExpoGeofencesNow();
+  });
+export const clearPersistedSenderGeofences = () => serializeGeofences(clearPersistedSenderGeofencesNow);
+export const stopSenderGeofences = (uid, reason = 'sign_out') =>
+  serializeGeofences(async () => {
+    if (registeredOwnerUid && uid && registeredOwnerUid !== uid && getAuth().currentUser?.uid !== uid) return;
+    if (typeof NativeModules?.NudgrNativeModule?.stopSenderGeofences === 'function') {
+      await NativeModules.NudgrNativeModule.stopSenderGeofences(uid || null, reason);
+    }
+    await stopExpoGeofencesNow();
     await clearPersistedSenderGeofencesNow();
     registeredOwnerUid = null;
   });

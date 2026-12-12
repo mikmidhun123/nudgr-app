@@ -193,11 +193,17 @@ export function subscribeConnections(uid, onChange, onError) {
             } catch (_) {}
           }
 
-          const verified = data.verification === 'invitation-code' || data.status === 'connected';
+          const verified = data.verification === 'invitation-code';
+          const legacyUnverified = !verified && data.status === 'connected';
           return {
             otherUid,
-            status: verified ? data.status || 'connected' : 'Verify connection code',
+            status: verified
+              ? data.status || 'connected'
+              : legacyUnverified
+              ? 'Re-enter code to verify'
+              : 'Verify connection code',
             verified,
+            legacyUnverified,
             connectionId: data.connectionId,
             profile,
           };

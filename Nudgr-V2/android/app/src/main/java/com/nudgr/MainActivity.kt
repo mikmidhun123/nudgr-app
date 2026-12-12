@@ -2,6 +2,7 @@ package com.nudgr
 
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 
 import com.facebook.react.ReactActivity
 import com.facebook.react.ReactActivityDelegate
@@ -55,8 +56,13 @@ class MainActivity : ReactActivity() {
     android.util.Log.d("MainActivity", "[NUDGR_INTENT] action=$action nudgeId=$nudgeId triggerId=$triggerId startAnswered=$startAnswered")
 
     if (startAnswered) {
+      NudgrRingtonePlayer.stop()
       NudgrIncomingState.set(this, nudgeId, "answered")
       NudgrNotificationHelper.cancelNotification(this, nudgeId)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        (getSystemService(android.content.Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager)
+          ?.requestDismissKeyguard(this, null)
+      }
     }
     // OPEN/full-screen keeps native ringing until IncomingNudge's audio is ready.
     NudgrNativeBridge.setInitialAction(this, action, nudgeId, triggerId, startAnswered)
@@ -68,6 +74,16 @@ class MainActivity : ReactActivity() {
       setShowWhenLocked(allowed)
       setTurnScreenOn(allowed)
     }
+  }
+
+  override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+    if (NudgrRingtonePlayer.isPlaying() &&
+      keyCode in listOf(KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_MUTE)
+    ) {
+      NudgrRingtonePlayer.stop()
+      return true
+    }
+    return super.onKeyDown(keyCode, event)
   }
 
   /**

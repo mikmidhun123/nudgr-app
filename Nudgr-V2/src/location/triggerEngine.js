@@ -1,25 +1,27 @@
-import { persistSenderPlan, clearSenderPlan } from './scheduledSender';
+import { AppState, NativeModules } from 'react-native';
 import { scheduleAllows, canTriggerByRepeatPolicy, REPEAT_MODE } from './geoUtils';
 import * as Location from 'expo-location';
 import {
   registerGeofencesForNudges,
   stopSenderGeofences,
   evaluateSenderNudges,
+  areGeofencesActive,
 } from './backgroundGeofence';
 import {
   subscribeSentNudges,
   NUDGE_STATUS,
+  NUDGE_DISABLE_MODE,
   isNudgeActive,
+  updateNudge,
 } from '../db/nudges';
 
 export * from './geoUtils';
 
 /**
- * Starts the geofence monitor for active Nudgrs sent by this device's user.
- * Uses OS-level geofencing (expo-location startGeofencingAsync) for background,
- * plus a foreground position watcher (watchPositionAsync) for real-time responsiveness
- * when moving while the app is open, and an immediate initial one-shot evaluation
- * so that stationary users or users already inside the radius trigger without delay.
+ * Starts the geofence monitor exclusively for Nudgrs SENT by this device's user (Phone A).
+ * - Phone B (zero sent Nudgrs) never requests foreground/background location or starts watchers.
+ * - Unmounting React cleans up JS listeners ONLY; OS geofences stay armed across Recents swipes
+ *   and are only cleared on sign-out, account switch, or when zero active sender Nudgrs remain.
  */
 export function startTriggerEngine({ uid, onStatus }) {
   let stopped = false;
@@ -27,37 +29,47 @@ export function startTriggerEngine({ uid, onStatus }) {
   let sentNudges = [];
   let syncInProgress = false;
   let pendingSync = false;
+  let pendingForceReRegister = false;
+  let pendingRequestPerms = true;
   let lastEligibilityKey = '';
+  const healedLegacyRepeatingIds = new Set();
 
-  const isStatusCandidate = (nudge) => {
-    const mode = nudge?.repeatMode || REPEAT_MODE.ONCE;
+  const isArmableCandidate = (nudge) => {
+    if (!nudge || nudge.senderUid !== uid) return false;
+    if (nudge.status === NUDGE_STATUS.CANCELLED) return false;
+    if (nudge.enabled === false && nudge.disableMode === NUDGE_DISABLE_MODE.MANUAL) return false;
+    const exp = nudge.schedule?.expiresAt;
+    if (typeof exp === 'number' && exp > 0 && Date.now() >= exp) return false;
+    const mode = nudge.repeatMode || REPEAT_MODE.ONCE;
     if (mode === REPEAT_MODE.ONCE) {
-      return nudge?.status === NUDGE_STATUS.ACTIVE || nudge?.status === NUDGE_STATUS.SCHEDULED;
+      return nudge.status === NUDGE_STATUS.ACTIVE || nudge.status === NUDGE_STATUS.SCHEDULED;
     }
-    return nudge?.status !== NUDGE_STATUS.CANCELLED;
+    return true;
   };
 
-  const eligible = (nudge) =>
-    isStatusCandidate(nudge) &&
+  const eligibleNow = (nudge) =>
+    isArmableCandidate(nudge) &&
     isNudgeActive(nudge) &&
     scheduleAllows(nudge) &&
     canTriggerByRepeatPolicy(nudge, new Date(), false);
 
   const eligibilityKey = () =>
     sentNudges
-      .filter(eligible)
+      .filter(eligibleNow)
       .map((nudge) => nudge.id)
       .sort()
       .join('|');
 
-  console.log(`[NUDGR_GEOFENCE_REGISTER] Starting sender geofence engine currentUserUid=${uid}`);
-
-  const startForegroundWatcher = async (activeNudges) => {
+  const stopForegroundWatcher = () => {
     if (fgWatcherSub) {
       fgWatcherSub.remove();
       fgWatcherSub = null;
     }
-    if (stopped || !activeNudges || activeNudges.length === 0) return;
+  };
+
+  const startForegroundWatcher = async (hasEligibleNow) => {
+    stopForegroundWatcher();
+    if (stopped || !hasEligibleNow) return;
 
     try {
       const fgPerm = await Location.getForegroundPermissionsAsync();
@@ -67,13 +79,20 @@ export function startTriggerEngine({ uid, onStatus }) {
         {
           accuracy: Location.Accuracy.High,
           mayShowUserSettingsDialog: false,
-          timeInterval: 5000,
-          distanceInterval: 10,
+          timeInterval: 8000,
+          distanceInterval: 15,
         },
         async (loc) => {
           if (stopped || !loc?.coords) return;
-          console.log(`[REAL_LOCATION]\ntimestamp=${new Date(loc.timestamp || Date.now()).toISOString()}\nlatitude=${loc.coords.latitude}\nlongitude=${loc.coords.longitude}\naccuracy=${loc.coords.accuracy}\nevent=FOREGROUND_GPS_UPDATE\nregionId=none\ntransition=NONE`);
-          await evaluateSenderNudges(loc.coords);
+          if (typeof NativeModules?.NudgrNativeModule?.evaluateSenderLocation === 'function') {
+            await NativeModules.NudgrNativeModule.evaluateSenderLocation(
+              loc.coords.latitude,
+              loc.coords.longitude,
+              typeof loc.coords.accuracy === 'number' ? loc.coords.accuracy : 50
+            );
+          } else {
+            await evaluateSenderNudges(loc.coords, null, sentNudges);
+          }
         }
       );
       if (stopped) {
@@ -81,95 +100,107 @@ export function startTriggerEngine({ uid, onStatus }) {
         return;
       }
       fgWatcherSub = watcher;
-      console.log('[GEOFENCE_DEBUG] Foreground position watcher active for real-time tracking');
-    } catch (err) {
-      console.warn('[GEOFENCE_DEBUG] Could not start foreground position watcher:', err.message);
-    }
+    } catch (_) {}
   };
 
-  const syncGeofences = async () => {
+  const syncGeofences = async ({ requestPermissions = true, forceReRegister = false } = {}) => {
     if (stopped) return;
 
-    await persistSenderPlan(uid, sentNudges);
-    if (stopped) return;
-
-    // Only the sender's device owns the physical geofence for a Nudgr.
     const allNudges = sentNudges.filter((n) => n?.id && n.senderUid === uid);
     lastEligibilityKey = eligibilityKey();
 
-    // Register geofences for any enabled Nudgr that is eligible or repeating (so EXIT transitions are tracked too)
-    const activeNudges = allNudges.filter(
+    // Auto-heal any repeating sender Nudgr left in legacy 'triggered'/'completed' status
+    for (const n of allNudges) {
+      const mode = n.repeatMode || REPEAT_MODE.ONCE;
+      if (
+        mode !== REPEAT_MODE.ONCE &&
+        n.enabled !== false &&
+        (n.status === NUDGE_STATUS.TRIGGERED || n.status === NUDGE_STATUS.COMPLETED) &&
+        !healedLegacyRepeatingIds.has(n.id) &&
+        typeof updateNudge === 'function'
+      ) {
+        healedLegacyRepeatingIds.add(n.id);
+        updateNudge(n.id, { status: NUDGE_STATUS.ACTIVE }).catch(() => {
+          healedLegacyRepeatingIds.delete(n.id);
+        });
+      }
+    }
+
+    // Include scheduled and today-paused sender Nudgrs so OS geofences remain armed across windows
+    const armableNudges = allNudges.filter(
       (n) =>
-        isStatusCandidate(n) &&
-        isNudgeActive(n) &&
-        scheduleAllows(n) &&
+        isArmableCandidate(n) &&
         typeof n.triggerLatitude === 'number' &&
         typeof n.triggerLongitude === 'number' &&
         typeof n.radiusKm === 'number'
     );
 
-    console.log(
-      `[NUDGR_GEOFENCE_REGISTER] Sync currentUserUid=${uid} sent=${allNudges.length} active=${activeNudges.length}`
-    );
-
-    if (activeNudges.length === 0) {
+    // Phone B / zero armed sender Nudgrs: NEVER request location permissions
+    if (armableNudges.length === 0) {
       if (onStatus) onStatus('no-active-nudges');
-      if (fgWatcherSub) {
-        fgWatcherSub.remove();
-        fgWatcherSub = null;
-      }
-      await stopSenderGeofences(uid);
+      stopForegroundWatcher();
+      await stopSenderGeofences(uid, 'no_active_nudges');
       return;
     }
 
-    const result = await registerGeofencesForNudges(activeNudges, () => !stopped);
+    const result = await registerGeofencesForNudges(
+      armableNudges,
+      () => !stopped,
+      requestPermissions,
+      forceReRegister
+    );
     if (stopped) return;
     if (result.success > 0) {
-      console.log(`[NUDGR_GEOFENCE_REGISTER] currentUserUid=${uid} registered=${result.success}`);
       if (onStatus) onStatus('monitoring-geofence', result.success);
     } else if (onStatus) {
-      console.warn('[GEOFENCE_DEBUG] Geofence registration failed:', result.reason);
       onStatus('location-unavailable', result.reason);
     }
 
-    // Start foreground position watcher for real-time responsiveness
-    await startForegroundWatcher(activeNudges);
+    const currentlyEligible = armableNudges.some((n) => isNudgeActive(n) && scheduleAllows(n));
+    await startForegroundWatcher(currentlyEligible);
 
-    // Immediately evaluate current position against active nudges
-    (async () => {
-      try {
-        let initialLoc = null;
+    if (currentlyEligible) {
+      (async () => {
         try {
-          initialLoc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High, mayShowUserSettingsDialog: false });
-        } catch (_) {
-          initialLoc = await Location.getLastKnownPositionAsync({ maxAge: 60000, requiredAccuracy: 200 });
-        }
-        if (!stopped && initialLoc?.coords) {
-          console.log(
-            `[TRIGGER_DIAG] Immediate initial location evaluation on engine start:\nlat=${initialLoc.coords.latitude}, lon=${initialLoc.coords.longitude}`
-          );
-          await evaluateSenderNudges(initialLoc.coords);
-        }
-      } catch (err) {
-        console.warn('[TRIGGER_DIAG] Initial position check error:', err.message);
-      }
-    })();
+          const fgPerm = await Location.getForegroundPermissionsAsync();
+          if (stopped || fgPerm.status !== 'granted') return;
+          let initialLoc = null;
+          try {
+            initialLoc = await Location.getCurrentPositionAsync({
+              accuracy: Location.Accuracy.Balanced,
+              mayShowUserSettingsDialog: false,
+            });
+          } catch (_) {
+            initialLoc = await Location.getLastKnownPositionAsync({ maxAge: 300000, requiredAccuracy: 500 });
+          }
+          if (!stopped && initialLoc?.coords) {
+            await evaluateSenderNudges(initialLoc.coords, null, sentNudges);
+          }
+        } catch (_) {}
+      })();
+    }
   };
 
-  const queueSync = async () => {
+  const queueSync = async ({ requestPermissions = true, forceReRegister = false } = {}) => {
     if (stopped) return;
     if (syncInProgress) {
       pendingSync = true;
+      pendingForceReRegister = pendingForceReRegister || forceReRegister;
+      pendingRequestPerms = pendingRequestPerms || requestPermissions;
       return;
     }
     syncInProgress = true;
     try {
-      await syncGeofences();
+      await syncGeofences({ requestPermissions, forceReRegister });
     } finally {
       syncInProgress = false;
       if (pendingSync && !stopped) {
+        const nextForce = pendingForceReRegister;
+        const nextReqPerm = pendingRequestPerms;
         pendingSync = false;
-        await queueSync();
+        pendingForceReRegister = false;
+        pendingRequestPerms = false;
+        await queueSync({ requestPermissions: nextReqPerm, forceReRegister: nextForce });
       }
     }
   };
@@ -179,24 +210,36 @@ export function startTriggerEngine({ uid, onStatus }) {
     async (nudges) => {
       if (stopped) return;
       sentNudges = nudges || [];
-      await queueSync();
+      await queueSync({ requestPermissions: true, forceReRegister: false });
     },
     (err) => console.warn('[triggerEngine] sent nudges subscription error:', err?.message)
   );
 
-  const clock = setInterval(() => {
-    if (!stopped && lastEligibilityKey !== eligibilityKey()) queueSync().catch(() => {});
+  // Re-assert OS geofences whenever user returns from Settings (e.g. after granting "Allow all the time")
+  const appStateSub =
+    typeof AppState?.addEventListener === 'function'
+      ? AppState.addEventListener('change', (nextState) => {
+          if (!stopped && nextState === 'active' && sentNudges.length > 0) {
+            queueSync({ requestPermissions: false, forceReRegister: true }).catch(() => {});
+          }
+        })
+      : null;
+
+  const clock = setInterval(async () => {
+    if (stopped) return;
+    const hasArmable = sentNudges.some(isArmableCandidate);
+    const activeInOs =
+      hasArmable && typeof areGeofencesActive === 'function' ? await areGeofencesActive() : true;
+    if (!stopped && (lastEligibilityKey !== eligibilityKey() || (hasArmable && !activeInOs))) {
+      queueSync({ requestPermissions: false, forceReRegister: !activeInOs }).catch(() => {});
+    }
   }, 30000);
 
-  return function stop() {
+  return function stopSessionListenersOnly() {
     clearInterval(clock);
     stopped = true;
-    console.log('[GEOFENCE_DEBUG] Stopping trigger engine');
-    if (fgWatcherSub) {
-      fgWatcherSub.remove();
-      fgWatcherSub = null;
-    }
+    stopForegroundWatcher();
+    if (appStateSub && typeof appStateSub.remove === 'function') appStateSub.remove();
     if (unsubSent) unsubSent();
-    return Promise.all([stopSenderGeofences(uid), clearSenderPlan(uid)]);
   };
 }

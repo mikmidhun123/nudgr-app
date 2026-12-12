@@ -2,11 +2,11 @@ package com.nudgr
 
 import android.app.Application
 import android.content.res.Configuration
+import androidx.work.Configuration as WorkConfiguration
 
 import com.facebook.react.PackageList
 import com.facebook.react.ReactApplication
 import com.facebook.react.ReactNativeApplicationEntryPoint.loadReactNative
-import com.facebook.react.ReactPackage
 import com.facebook.react.ReactHost
 import com.facebook.react.common.ReleaseLevel
 import com.facebook.react.defaults.DefaultNewArchitectureEntryPoint
@@ -14,7 +14,13 @@ import com.facebook.react.defaults.DefaultNewArchitectureEntryPoint
 import expo.modules.ApplicationLifecycleDispatcher
 import expo.modules.ExpoReactHostFactory
 
-class MainApplication : Application(), ReactApplication {
+class MainApplication : Application(), ReactApplication, WorkConfiguration.Provider {
+
+  override val workManagerConfiguration: WorkConfiguration
+    get() = WorkConfiguration.Builder()
+      // Isolate WorkManager JobScheduler IDs from NudgrDeliveryReceipts (73121) and NudgrSenderScheduleService (73122)
+      .setJobSchedulerJobIdRange(74000, 75000)
+      .build()
 
   override val reactHost: ReactHost by lazy {
     ExpoReactHostFactory.getDefaultReactHost(
@@ -42,6 +48,11 @@ class MainApplication : Application(), ReactApplication {
       .setBooleanValue("crashlytics_auto_collection_enabled", crashReporting)
     com.google.firebase.crashlytics.FirebaseCrashlytics.getInstance().setCrashlyticsCollectionEnabled(crashReporting)
     if (BuildConfig.NUDGR_QA_BUILD) com.google.firebase.crashlytics.FirebaseCrashlytics.getInstance().deleteUnsentReports()
+
+    // Native Kotlin owns incoming call channel creation before JS ever boots, preventing AudioAttributes poisoning.
+    NudgrNotificationHelper.createNotificationChannel(this)
+    NudgrTraceStore.auditProcessStart(this)
+
     DefaultNewArchitectureEntryPoint.releaseLevel = try {
       ReleaseLevel.valueOf(BuildConfig.REACT_NATIVE_RELEASE_LEVEL.uppercase())
     } catch (e: IllegalArgumentException) {

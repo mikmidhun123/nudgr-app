@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   StyleSheet,
   Text,
@@ -10,6 +10,7 @@ import {
   StatusBar,
   Platform,
 } from 'react-native';
+import * as Clipboard from 'expo-clipboard';
 import {
   scheduleTestNotification,
   getNotificationDiagnostics,
@@ -17,7 +18,11 @@ import {
   verifyScheduledNudgeAlarms,
   cancelNudgeAlarm,
 } from '../notifications/localNotifications';
-import { getRuntimeStatuses } from '../diagnostics/runtimeStatus';
+import {
+  NATIVE_CALLS_CHANNEL_ID,
+  scheduleNativeLockedScreenRingTest,
+} from '../notifications/nativeNotificationBridge';
+import { getRuntimeStatuses, clearRuntimeStatuses } from '../diagnostics/runtimeStatus';
 import { getGeofenceDiagnostics } from '../location/debugStatus';
 import AmbientBackground from './AmbientBackground';
 import { THEME } from './theme';
@@ -26,8 +31,21 @@ export default function ProfileScreen({ uid, email, displayName, onBack, onSignO
   // Notification testing state
   const [testStatus, setTestStatus] = useState(null);
   const [testing, setTesting] = useState(false);
-  const [diagnostics, setDiagnostics] = useState(null);
+  const [, setDiagnostics] = useState(null);
   const [triggerTrace, setTriggerTrace] = useState(null);
+  const [engineSummary, setEngineSummary] = useState(null);
+
+  useEffect(() => {
+    let active = true;
+    getGeofenceDiagnostics()
+      .then((diag) => {
+        if (active) setEngineSummary(diag);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Time Trigger testing state
   const [timeTestStatus, setTimeTestStatus] = useState(null);
@@ -76,6 +94,26 @@ export default function ProfileScreen({ uid, email, displayName, onBack, onSignO
     }
   };
 
+  const runNativeLockedCallTest = async () => {
+    setTesting(true);
+    try {
+      const ok = await scheduleNativeLockedScreenRingTest(10);
+      if (ok) {
+        setTestStatus({
+          message:
+            `10s Native Call Ring Test scheduled on ${NATIVE_CALLS_CHANNEL_ID}!\nSwipe Nudgr from Recents and lock your screen NOW to verify your phone's configured ringtone + full-screen/heads-up alert.`,
+          isError: false,
+        });
+      } else {
+        await runTestNotification(10);
+      }
+    } catch (e) {
+      setTestStatus({ message: `Native ring test error: ${e.message}`, isError: true });
+    } finally {
+      setTesting(false);
+    }
+  };
+
   const inspectTriggerTrace = async () => {
     setTesting(true);
     try {
@@ -83,12 +121,36 @@ export default function ProfileScreen({ uid, email, displayName, onBack, onSignO
         getGeofenceDiagnostics(),
         getRuntimeStatuses(),
       ]);
-      setTriggerTrace({ geofence, entries: entries.slice(0, 6) });
+      setEngineSummary(geofence);
+      setTriggerTrace({ geofence, entries: entries.slice(0, 40) });
     } catch (e) {
       setTestStatus({ message: `Trigger trace error: ${e.message}`, isError: true });
     } finally {
       setTesting(false);
     }
+  };
+
+  const copyTraceBundle = async () => {
+    try {
+      const [geofence, entries] = await Promise.all([
+        getGeofenceDiagnostics(),
+        getRuntimeStatuses(),
+      ]);
+      const payload = {
+        exportedAt: new Date().toISOString(),
+        geofence,
+        entries: entries.slice(0, 80),
+      };
+      await Clipboard.setStringAsync(JSON.stringify(payload, null, 2));
+      Alert.alert('Trace Copied', 'Sanitized stage-by-stage field-test JSON copied to clipboard.');
+    } catch (e) {
+      Alert.alert('Copy Failed', e.message);
+    }
+  };
+
+  const handleClearTrace = async () => {
+    await clearRuntimeStatuses();
+    await inspectTriggerTrace();
   };
 
   const runTimeTest = async (seconds = 60) => {
@@ -229,10 +291,18 @@ export default function ProfileScreen({ uid, email, displayName, onBack, onSignO
             </View>
             <View style={{ flex: 1 }}>
               <Text style={styles.rowTitle}>Geofence Engine</Text>
-              <Text style={styles.rowSubtitle}>Background arrival monitor active</Text>
+              <Text style={styles.rowSubtitle}>
+                {engineSummary?.statusMessage || 'Checking arrival monitor status...'}
+              </Text>
             </View>
             <View style={styles.activePill}>
-              <Text style={styles.activePillText}>ACTIVE</Text>
+              <Text style={styles.activePillText}>
+                {engineSummary?.geofencesStarted
+                  ? 'ACTIVE'
+                  : (engineSummary?.armedNudgesCount || 0) === 0
+                  ? 'IDLE'
+                  : 'CHECK'}
+              </Text>
             </View>
           </View>
         </View>
@@ -265,11 +335,11 @@ export default function ProfileScreen({ uid, email, displayName, onBack, onSignO
 
           <TouchableOpacity
             style={styles.devPrimaryBtn}
-            onPress={() => runTestNotification(10)}
+            onPress={runNativeLockedCallTest}
             disabled={testing}
             activeOpacity={0.8}
           >
-            <Text style={styles.devPrimaryBtnText}>TEST 10S BACKGROUND ALERT</Text>
+            <Text style={styles.devPrimaryBtnText}>TEST 10S LOCKED-SCREEN CALL RING</Text>
           </TouchableOpacity>
 
           <View style={styles.devBtnRow}>
@@ -326,13 +396,45 @@ export default function ProfileScreen({ uid, email, displayName, onBack, onSignO
           >
             <Text style={styles.devPrimaryBtnText}>INSPECT TRIGGER TRACE</Text>
           </TouchableOpacity>
+          <View style={styles.devBtnRow}>
+            <TouchableOpacity
+              style={styles.devSecondaryBtn}
+              onPress={copyTraceBundle}
+              disabled={testing}
+              activeOpacity={0.8}
+            >
+              <Text style={styles.devSecondaryBtnText}>Copy Trace JSON</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.devSecondaryBtn}
+              onPress={handleClearTrace}
+              disabled={testing}
+              activeOpacity={0.8}
+            >
+              <Text style={styles.devSecondaryBtnText}>Clear Trace</Text>
+            </TouchableOpacity>
+          </View>
           {triggerTrace && (
             <View style={styles.statusBox}>
               <Text style={styles.statusBoxText}>
-                OS geofence: {triggerTrace.geofence.geofencesStarted ? 'REGISTERED' : 'NOT REGISTERED'}
-                {'\n'}Regions: {triggerTrace.geofence.activeRegionsCount} · Background location: {triggerTrace.geofence.backgroundPermission}
+                Engine: {triggerTrace.geofence.engine} · OS geofence: {triggerTrace.geofence.geofencesStarted ? 'REGISTERED' : 'IDLE/OFF'}
+                {'\n'}OS Regions: {triggerTrace.geofence.activeRegionsCount} (Armed Nudgrs: {triggerTrace.geofence.armedNudgesCount || 0}, Outbox: {triggerTrace.geofence.pendingOutboxCount || 0})
+                {'\n'}BG Location: {triggerTrace.geofence.backgroundPermission} · GPS On: {triggerTrace.geofence.locationServicesEnabled ? 'YES' : 'NO'}
+                {triggerTrace.geofence.systemReadiness
+                  ? `\nChannel: ${triggerTrace.geofence.systemReadiness.callsChannelId} (${(triggerTrace.geofence.systemReadiness.callsChannelMuted || triggerTrace.geofence.systemReadiness.callsChannelSilent || triggerTrace.geofence.systemReadiness.callsChannelLowImportance) ? 'MUTED/SILENT' : 'OK'}) · Ringtone: ${triggerTrace.geofence.systemReadiness.systemRingtoneTitle || 'Default'} · FSI: ${triggerTrace.geofence.systemReadiness.fullScreenAllowed ? 'ON' : 'OFF'} · Battery Unrestricted: ${triggerTrace.geofence.systemReadiness.batteryUnrestricted ? 'YES' : 'NO'} · ForceStoppedPrev: ${triggerTrace.geofence.systemReadiness.wasForceStoppedPreviously ? 'YES' : 'NO'}`
+                  : ''}
                 {triggerTrace.entries.length > 0
-                  ? `\n\n${triggerTrace.entries.map((entry) => `[${entry.stage}] ${entry.message}`).join('\n')}`
+                  ? `\n\n${triggerTrace.entries
+                      .map((entry) => {
+                        const t = entry.tsMs
+                          ? new Date(entry.tsMs).toLocaleTimeString()
+                          : entry.at
+                          ? new Date(entry.at).toLocaleTimeString()
+                          : '';
+                        const tag = `[${t}] [${entry.side || 'app'}:${entry.stage}] ${entry.outcome || ''}${entry.reasonCode && entry.reasonCode !== 'NONE' ? ` (${entry.reasonCode})` : ''}`;
+                        return `${tag}\n  ${entry.message || ''}`;
+                      })
+                      .join('\n')}`
                   : '\n\nNo runtime events captured yet.'}
               </Text>
             </View>
